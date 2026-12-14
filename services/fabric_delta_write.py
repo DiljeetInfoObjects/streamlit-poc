@@ -1,0 +1,611 @@
+"""Direct OneLake Delta writes via delta-rs (Phase 1 — not wired into repository).
+
+Read path remains SQL Analytics. Notebook writes remain the production fallback
+until a feature flag integrates this writer into ``FabricEmployeeRepository``.
+
+Atomicity limitation
+--------------------
+Create touches **two** Delta tables (``employee_create_keys`` then
+``employees``) in **separate** commits. There is no cross-table transaction.
+A crash or concurrent writer between those commits can leave an idempotency
+key claimed without a matching employee row (or the reverse under races).
+Delta does **not** enforce primary-key uniqueness on ``employee_id``; this
+writer checks existence then merges, which is best-effort under concurrency.
+
+This module never falls back to the notebook writer or SQLite.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Callable, Mapping, Optional, Protocol
+
+import pyarrow as pa
+
+from config.settings import Settings, get_settings
+from services.employee_models import EmployeeCreate, EmployeeRecord, EmployeeUpdate
+from services.logging_config import get_logger
+from services.repositories.base import (
+    ConcurrencyConflictError,
+    DuplicateEmployeeError,
+    EmployeeNotFoundError,
+    RepositoryError,
+)
+
+logger = get_logger(__name__)
+
+STORAGE_SCOPE = "https://storage.azure.com/.default"
+ONELAKE_DFS_HOST = "onelake.dfs.fabric.microsoft.com"
+CREATE_KEYS_TABLE = "employee_create_keys"
+
+# Verified delta-rs 1.7.0 OneLake profile (spike).
+_STORAGE_OPTION_KEYS = ("azure_storage_account_name", "azure_storage_token", "azure_use_fabric_endpoint")
+
+
+class FabricDeltaWriteError(RepositoryError):
+    """Infrastructure / protocol failure for direct Delta writes."""
+
+
+class DeltaCommitConflictError(FabricDeltaWriteError):
+    """Raised when a Delta log commit loses a concurrent transaction race."""
+
+
+class DeltaCommitUncertainError(FabricDeltaWriteError):
+    """Raised when commit success cannot be confirmed; never treat as success."""
+
+
+class _DeltaTableLike(Protocol):
+    def version(self) -> int: ...
+
+    def to_pyarrow_table(self, *args: Any, **kwargs: Any) -> pa.Table: ...
+
+    def merge(self, *args: Any, **kwargs: Any) -> Any: ...
+
+
+DeltaTableFactory = Callable[[str, dict[str, str]], _DeltaTableLike]
+
+
+def build_table_uri(
+    *,
+    workspace_id: str,
+    lakehouse_id: str,
+    schema: str,
+    table: str,
+) -> str:
+    """GUID-based ABFS URI: ``…/{lakehouse}/Tables/{schema}/{table}``."""
+    ws = workspace_id.strip().strip("/")
+    lh = lakehouse_id.strip().strip("/")
+    sch = schema.strip().strip("/")
+    tbl = table.strip().strip("/")
+    return f"abfss://{ws}@{ONELAKE_DFS_HOST}/{lh}/Tables/{sch}/{tbl}"
+
+
+def build_storage_options(token: str) -> dict[str, str]:
+    """Storage options accepted by delta-rs against OneLake Fabric endpoints."""
+    if not token:
+        raise FabricDeltaWriteError("Empty storage token")
+    return {
+        "azure_storage_account_name": "onelake",
+        "azure_storage_token": token,
+        "azure_use_fabric_endpoint": "true",
+    }
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _as_datetime(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo else value
+    if hasattr(value, "to_pydatetime"):
+        dt = value.to_pydatetime()
+        return dt.replace(tzinfo=None) if getattr(dt, "tzinfo", None) else dt
+    text = str(value).strip()
+    if not text or text.lower() in {"nat", "none", "null"}:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def _row_dict_from_table(table: pa.Table) -> Optional[dict[str, Any]]:
+    if table is None or table.num_rows == 0:
+        return None
+    return {col: table.column(col)[0].as_py() for col in table.column_names}
+
+
+def _employee_record_from_row(row: Mapping[str, Any]) -> EmployeeRecord:
+    version = row.get("version")
+    try:
+        version_i = int(version) if version is not None else 1
+    except (TypeError, ValueError):
+        version_i = 1
+    return EmployeeRecord(
+        employee_id=int(row["employee_id"]),
+        name=str(row["name"]),
+        department=str(row["department"]),
+        salary=int(row["salary"]),
+        status=str(row["status"]),
+        version=version_i,
+        created_at=_as_datetime(row.get("created_at")),
+        updated_at=_as_datetime(row.get("updated_at")),
+    )
+
+
+def _is_commit_conflict(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    text = str(exc).lower()
+    if name == "CommitFailedError":
+        return True
+    markers = (
+        "concurrent",
+        "metadata changed",
+        "transaction failed",
+        "commit failed",
+        "version mismatch",
+        "conflict",
+    )
+    return any(m in text for m in markers) and (
+        "delta" in text or "commit" in text or name.endswith("Error")
+    )
+
+
+class FabricDeltaWriteService:
+    """Read/write helpers for ``dbo.employees`` and ``dbo.employee_create_keys``.
+
+    Not integrated into ``FabricEmployeeRepository`` in Phase 1.
+    """
+
+    def __init__(
+        self,
+        settings: Optional[Settings] = None,
+        *,
+        credential: Any = None,
+        delta_table_factory: Optional[DeltaTableFactory] = None,
+        token_provider: Optional[Callable[[], str]] = None,
+    ) -> None:
+        self._settings = settings or get_settings()
+        self._credential = credential
+        self._delta_table_factory = delta_table_factory
+        self._token_provider = token_provider
+        self._cached_token: Optional[str] = None
+
+    def require_onelake_config(self) -> tuple[str, str]:
+        """Return (workspace_id, lakehouse_id) or raise."""
+        missing = [
+            name
+            for name, value in (
+                ("FABRIC_WORKSPACE_ID", self._settings.fabric_workspace_id),
+                ("FABRIC_LAKEHOUSE_ID", self._settings.fabric_lakehouse_id),
+            )
+            if not value
+        ]
+        if missing:
+            raise FabricDeltaWriteError(
+                "Missing OneLake configuration: " + ", ".join(missing)
+            )
+        assert self._settings.fabric_workspace_id
+        assert self._settings.fabric_lakehouse_id
+        return (
+            self._settings.fabric_workspace_id.strip(),
+            self._settings.fabric_lakehouse_id.strip(),
+        )
+
+    def employees_uri(self) -> str:
+        ws, lh = self.require_onelake_config()
+        return build_table_uri(
+            workspace_id=ws,
+            lakehouse_id=lh,
+            schema=self._settings.fabric_schema or "dbo",
+            table=self._settings.fabric_employees_table or "employees",
+        )
+
+    def create_keys_uri(self) -> str:
+        ws, lh = self.require_onelake_config()
+        return build_table_uri(
+            workspace_id=ws,
+            lakehouse_id=lh,
+            schema=self._settings.fabric_schema or "dbo",
+            table=CREATE_KEYS_TABLE,
+        )
+
+    def acquire_storage_token(self) -> str:
+        """Acquire a storage token; never log the token value."""
+        if self._token_provider is not None:
+            token = self._token_provider()
+            if not token:
+                raise FabricDeltaWriteError("Empty storage token from token_provider")
+            self._cached_token = token
+            return token
+
+        from azure.identity import DefaultAzureCredential
+
+        credential = self._credential
+        if credential is None:
+            credential = DefaultAzureCredential(
+                exclude_interactive_browser_credential=True
+            )
+            self._credential = credential
+
+        logger.info(
+            "Acquiring OneLake storage token scope=%s via DefaultAzureCredential",
+            STORAGE_SCOPE,
+        )
+        try:
+            access = credential.get_token(STORAGE_SCOPE)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Storage token acquisition failed: %s", type(exc).__name__
+            )
+            raise FabricDeltaWriteError(
+                f"Failed to acquire storage token: {type(exc).__name__}"
+            ) from exc
+
+        if not access or not getattr(access, "token", None):
+            raise FabricDeltaWriteError("Empty storage token returned")
+
+        logger.info(
+            "Storage token acquired expires_on=%s",
+            getattr(access, "expires_on", None),
+        )
+        self._cached_token = access.token
+        return access.token
+
+    def storage_options(self, *, refresh: bool = False) -> dict[str, str]:
+        if refresh or not self._cached_token:
+            self.acquire_storage_token()
+        assert self._cached_token
+        return build_storage_options(self._cached_token)
+
+    def _open_table(self, uri: str, *, refresh_token: bool = False) -> _DeltaTableLike:
+        from deltalake import DeltaTable
+
+        options = self.storage_options(refresh=refresh_token)
+        # Log keys only — never values (token lives in options).
+        logger.info(
+            "Opening Delta table uri=%s storage_option_keys=%s",
+            uri,
+            sorted(options.keys()),
+        )
+        factory = self._delta_table_factory or (
+            lambda u, o: DeltaTable(u, storage_options=o)
+        )
+        try:
+            table = factory(uri, options)
+        except Exception as exc:  # noqa: BLE001
+            raise FabricDeltaWriteError(
+                f"Failed to open Delta table: {type(exc).__name__}: {exc}"
+            ) from exc
+        # Touch version() as a light validation that the log is readable.
+        try:
+            _ = table.version()
+        except Exception as exc:  # noqa: BLE001
+            raise FabricDeltaWriteError(
+                f"Delta table opened but version() failed: {type(exc).__name__}"
+            ) from exc
+        return table
+
+    def validate_tables(self) -> dict[str, int]:
+        """Open both tables and return their current Delta versions."""
+        employees = self._open_table(self.employees_uri(), refresh_token=True)
+        keys = self._open_table(self.create_keys_uri())
+        return {
+            "employees_version": int(employees.version()),
+            "employee_create_keys_version": int(keys.version()),
+        }
+
+    def get_employee(self, employee_id: int) -> Optional[EmployeeRecord]:
+        if employee_id <= 0:
+            raise ValueError("employee_id must be a positive integer")
+        table = self._open_table(self.employees_uri())
+        arrow = table.to_pyarrow_table(
+            filters=[("employee_id", "=", int(employee_id))]
+        )
+        row = _row_dict_from_table(arrow)
+        if row is None:
+            return None
+        return _employee_record_from_row(row)
+
+    def get_idempotency_record(self, idempotency_key: str) -> Optional[dict[str, Any]]:
+        key = (idempotency_key or "").strip()
+        if not key:
+            raise ValueError("idempotency_key is required")
+        table = self._open_table(self.create_keys_uri())
+        arrow = table.to_pyarrow_table(
+            filters=[("idempotency_key", "=", key)]
+        )
+        return _row_dict_from_table(arrow)
+
+    def _employee_source_table(self, row: Mapping[str, Any]) -> pa.Table:
+        created = _as_datetime(row["created_at"]) or _utc_now()
+        updated = _as_datetime(row["updated_at"]) or _utc_now()
+        return pa.table(
+            {
+                "employee_id": pa.array([int(row["employee_id"])], type=pa.int32()),
+                "name": pa.array([str(row["name"])], type=pa.string()),
+                "department": pa.array([str(row["department"])], type=pa.string()),
+                "salary": pa.array([int(row["salary"])], type=pa.int32()),
+                "status": pa.array([str(row["status"])], type=pa.string()),
+                "version": pa.array([int(row["version"])], type=pa.int32()),
+                "created_at": pa.array([created], type=pa.timestamp("us")),
+                "updated_at": pa.array([updated], type=pa.timestamp("us")),
+            }
+        )
+
+    def _keys_source_table(self, row: Mapping[str, Any]) -> pa.Table:
+        created = _as_datetime(row["created_at"]) or _utc_now()
+        return pa.table(
+            {
+                "idempotency_key": pa.array(
+                    [str(row["idempotency_key"])], type=pa.string()
+                ),
+                "employee_id": pa.array([int(row["employee_id"])], type=pa.int32()),
+                "operation": pa.array([str(row["operation"])], type=pa.string()),
+                "status": pa.array([str(row["status"])], type=pa.string()),
+                "created_at": pa.array([created], type=pa.timestamp("us")),
+            }
+        )
+
+    def _execute_merge(
+        self,
+        delta_table: _DeltaTableLike,
+        *,
+        source: pa.Table,
+        predicate: str,
+        when_matched_update_all: bool = False,
+        when_not_matched_insert_all: bool = False,
+        matched_predicate: Optional[str] = None,
+        operation: str,
+    ) -> dict[str, Any]:
+        try:
+            merger = delta_table.merge(
+                source=source,
+                predicate=predicate,
+                source_alias="s",
+                target_alias="t",
+            )
+            if when_matched_update_all:
+                merger = merger.when_matched_update_all(predicate=matched_predicate)
+            if when_not_matched_insert_all:
+                merger = merger.when_not_matched_insert_all()
+            metrics = merger.execute()
+        except Exception as exc:  # noqa: BLE001
+            if _is_commit_conflict(exc):
+                logger.error(
+                    "Delta commit conflict during %s: %s",
+                    operation,
+                    type(exc).__name__,
+                )
+                raise DeltaCommitConflictError(
+                    f"Delta transaction conflict during {operation}: "
+                    f"{type(exc).__name__}"
+                ) from exc
+            logger.error(
+                "Delta merge failed during %s: %s",
+                operation,
+                type(exc).__name__,
+            )
+            raise FabricDeltaWriteError(
+                f"Delta merge failed during {operation}: {type(exc).__name__}"
+            ) from exc
+
+        if metrics is None:
+            raise DeltaCommitUncertainError(
+                f"Delta merge for {operation} returned no metrics; "
+                "commit outcome is uncertain"
+            )
+        if not isinstance(metrics, dict):
+            # Some mocks may return MagicMock — treat non-dict as uncertain in prod.
+            raise DeltaCommitUncertainError(
+                f"Delta merge for {operation} returned unexpected metrics type; "
+                "commit outcome is uncertain"
+            )
+        return metrics
+
+    def create_employee(
+        self,
+        employee: EmployeeCreate,
+        *,
+        idempotency_key: str,
+    ) -> EmployeeRecord:
+        """Insert an employee with idempotency-key semantics (two Delta commits).
+
+        Same key → return existing employee (replay). Existing ``employee_id``
+        with a different key → ``DuplicateEmployeeError``. New rows start at
+        ``version=1``.
+        """
+        key = (idempotency_key or "").strip()
+        if not key:
+            raise ValueError("idempotency_key is required")
+
+        # 1) Same-key replay
+        prior = self.get_idempotency_record(key)
+        if prior is not None:
+            bound_id = int(prior["employee_id"])
+            if bound_id != int(employee.employee_id):
+                raise DuplicateEmployeeError(employee.employee_id)
+            existing = self.get_employee(bound_id)
+            if existing is None:
+                raise FabricDeltaWriteError(
+                    f"Idempotency key {key!r} is bound to employee_id={bound_id} "
+                    "but the employees row is missing (two-table atomicity gap)"
+                )
+            logger.info(
+                "Idempotent create replay key_present employee_id=%s",
+                bound_id,
+            )
+            return existing
+
+        # 2) Duplicate employee_id
+        if self.get_employee(int(employee.employee_id)) is not None:
+            raise DuplicateEmployeeError(employee.employee_id)
+
+        now = _utc_now()
+
+        # 3) Claim idempotency key (commit A) — not atomic with employee insert.
+        keys_table = self._open_table(self.create_keys_uri())
+        key_source = self._keys_source_table(
+            {
+                "idempotency_key": key,
+                "employee_id": int(employee.employee_id),
+                "operation": "insert",
+                "status": "completed",
+                "created_at": now,
+            }
+        )
+        self._execute_merge(
+            keys_table,
+            source=key_source,
+            predicate="t.idempotency_key = s.idempotency_key",
+            when_not_matched_insert_all=True,
+            operation="claim_idempotency_key",
+        )
+
+        claimed = self.get_idempotency_record(key)
+        if claimed is None:
+            raise DeltaCommitUncertainError(
+                "Idempotency key claim did not become visible; outcome uncertain"
+            )
+        if int(claimed["employee_id"]) != int(employee.employee_id):
+            raise DuplicateEmployeeError(employee.employee_id)
+
+        # Another writer may have inserted the employee after our existence check.
+        already = self.get_employee(int(employee.employee_id))
+        if already is not None:
+            logger.info(
+                "Create treated as replay after key claim employee_id=%s",
+                employee.employee_id,
+            )
+            return already
+
+        # 4) Insert employee (commit B)
+        employees = self._open_table(self.employees_uri())
+        emp_source = self._employee_source_table(
+            {
+                "employee_id": int(employee.employee_id),
+                "name": employee.name,
+                "department": employee.department,
+                "salary": int(employee.salary),
+                "status": employee.status.value,
+                "version": 1,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        metrics = self._execute_merge(
+            employees,
+            source=emp_source,
+            predicate="t.employee_id = s.employee_id",
+            when_not_matched_insert_all=True,
+            operation="insert_employee",
+        )
+
+        landed = self.get_employee(int(employee.employee_id))
+        if landed is None:
+            # Concurrent insert may have won without our row becoming visible,
+            # or commit appeared to succeed without a readable row.
+            raise DeltaCommitUncertainError(
+                f"Employee insert for employee_id={employee.employee_id} "
+                f"did not become visible after merge metrics={metrics!r}; "
+                "outcome uncertain"
+            )
+        if landed.version != 1:
+            # Unexpected — do not invent success semantics.
+            raise FabricDeltaWriteError(
+                f"Inserted employee_id={employee.employee_id} has unexpected "
+                f"version={landed.version}"
+            )
+        logger.info(
+            "Delta create succeeded employee_id=%s version=1",
+            employee.employee_id,
+        )
+        return landed
+
+    def update_employee(
+        self,
+        employee_id: int,
+        employee: EmployeeUpdate,
+    ) -> EmployeeRecord:
+        """OCC update: require ``expected_version``, bump version by exactly one."""
+        if employee_id <= 0:
+            raise ValueError("employee_id must be a positive integer")
+        if employee.employee_id != employee_id:
+            raise ValueError("employee_id path/body mismatch")
+        if not employee.has_updates():
+            raise ValueError("At least one field to update is required")
+
+        current = self.get_employee(employee_id)
+        if current is None:
+            raise EmployeeNotFoundError(employee_id)
+
+        if current.version != employee.expected_version:
+            raise ConcurrencyConflictError(
+                employee_id,
+                expected_version=employee.expected_version,
+                actual_version=current.version,
+            )
+
+        new_name = employee.name if employee.name is not None else current.name
+        new_dept = (
+            employee.department if employee.department is not None else current.department
+        )
+        new_salary = (
+            int(employee.salary) if employee.salary is not None else current.salary
+        )
+        new_status = (
+            employee.status.value if employee.status is not None else current.status
+        )
+        new_version = current.version + 1
+        new_updated = _utc_now()
+        created_at = current.created_at or new_updated
+
+        employees = self._open_table(self.employees_uri())
+        source = self._employee_source_table(
+            {
+                "employee_id": int(employee_id),
+                "name": new_name,
+                "department": new_dept,
+                "salary": new_salary,
+                "status": new_status,
+                "version": new_version,
+                "created_at": created_at,
+                "updated_at": new_updated,
+            }
+        )
+
+        # Predicate includes OCC token so a concurrent bump fails the match.
+        predicate = (
+            f"t.employee_id = s.employee_id AND t.version = {int(employee.expected_version)}"
+        )
+        metrics = self._execute_merge(
+            employees,
+            source=source,
+            predicate=predicate,
+            when_matched_update_all=True,
+            operation="update_employee",
+        )
+
+        after = self.get_employee(employee_id)
+        if after is None:
+            raise DeltaCommitUncertainError(
+                f"Employee {employee_id} missing after OCC merge; outcome uncertain "
+                f"metrics={metrics!r}"
+            )
+        if after.version != new_version:
+            # Merge matched 0 rows (lost race) or another writer advanced further.
+            raise ConcurrencyConflictError(
+                employee_id,
+                expected_version=employee.expected_version,
+                actual_version=after.version,
+            )
+
+        logger.info(
+            "Delta update succeeded employee_id=%s version=%s",
+            employee_id,
+            new_version,
+        )
+        return after

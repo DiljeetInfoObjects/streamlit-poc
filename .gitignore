@@ -109,3 +109,4 @@ docker-compose.override.yml
 # Cursor / agent local artifacts
 # -----------------------------------------------------------------------------
 .cursor/
+sitecontainer-rollback.json
