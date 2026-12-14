@@ -34,7 +34,6 @@ from services.employee_hub_ui import (
     apply_mid_session_auth_failure,
     auth_mode_caption,
     clear_mutation_notice,
-    directory_summary,
     fabric_backend_requires_app_auth,
     friendly_auth_error,
     friendly_directory_error,
@@ -82,13 +81,6 @@ STATUS_OPTIONS = [s.value for s in EmployeeStatus]
 _HUB_CSS = """
 <style>
     .block-container { padding-top: 1.5rem; padding-bottom: 2rem; max-width: 1200px; }
-    div[data-testid="stMetric"] {
-        background: #f7f8fa;
-        border: 1px solid #e6e8eb;
-        border-radius: 10px;
-        padding: 0.75rem 1rem;
-    }
-    div[data-testid="stMetric"] label { color: #5c6570 !important; }
     h1 { letter-spacing: -0.02em; margin-bottom: 0.15rem !important; }
     .hub-subtitle { color: #5c6570; font-size: 1.05rem; margin-bottom: 1.25rem; }
     .hub-section-title { font-size: 1.25rem; font-weight: 600; margin-bottom: 0.35rem; }
@@ -643,19 +635,6 @@ def render_employee_directory(service: EmployeeService) -> None:
     # Directory is current — clear one-shot mutation banner after a successful load.
     if notice:
         clear_mutation_notice(st.session_state)
-
-    summary = directory_summary(df)
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Employees", summary.total)
-    m2.metric("Active", summary.active)
-    m3.metric("Departments", summary.departments)
-    m4.metric(
-        "Last load",
-        f"{st.session_state.last_duration:.1f}s"
-        if st.session_state.last_duration is not None
-        else "—",
-    )
-    st.write("")
 
     if len(df) == 0:
         st.info("No employees match the current filters.")
