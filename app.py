@@ -1,4 +1,4 @@
-"""Streamlit UI for employee CRUD with pluggable LOCAL / FABRIC backends."""
+"""Streamlit UI — Employee Hub (LOCAL / FABRIC backends)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import logging
 import streamlit as st
 from pydantic import ValidationError
 
-from config.settings import DataBackend, clear_settings_cache, get_settings
-from services.auth import AuthError, TokenAudience, get_authenticator, reset_authenticator
+from config.settings import AuthMode, DataBackend, clear_settings_cache, get_settings
+from services.auth import AuthError, TokenAudience, get_authenticator
 from services.employee_directory_ui import (
     DIRECTORY_COL_WEIGHTS,
     DIRECTORY_HEADERS,
@@ -18,7 +18,6 @@ from services.employee_directory_ui import (
     apply_update_success,
     build_update_kwargs,
     cancel_inline_editor,
-    clear_editor,
     conflict_reload_message,
     edit_form_key,
     edit_widget_key,
@@ -30,6 +29,22 @@ from services.employee_directory_ui import (
     open_inline_editor,
     queue_inline_update,
     should_execute_pending_update,
+)
+from services.employee_hub_ui import (
+    apply_mid_session_auth_failure,
+    auth_mode_caption,
+    clear_mutation_notice,
+    directory_summary,
+    fabric_backend_requires_app_auth,
+    friendly_auth_error,
+    friendly_directory_error,
+    invalidate_directory_on_load_failure,
+    mark_directory_load_attempted,
+    prepare_retry_connection,
+    prepare_retry_directory_load,
+    record_mutation_notice,
+    should_auto_warm_app_credentials,
+    should_initial_load_directory,
 )
 from services.employee_models import ALLOWED_DEPARTMENTS, EmployeeStatus
 from services.employee_service import EmployeeService
@@ -48,7 +63,7 @@ clear_settings_cache()
 try:
     settings = get_settings()
 except ValidationError as exc:
-    st.set_page_config(page_title="Employees POC", layout="wide")
+    st.set_page_config(page_title="Employee Hub", layout="wide")
     st.error(f"Invalid configuration: {exc}")
     st.stop()
 
@@ -56,7 +71,7 @@ configure_logging(settings.log_level)
 logger = logging.getLogger(__name__)
 
 st.set_page_config(
-    page_title="Employees POC",
+    page_title="Employee Hub",
     page_icon=None,
     layout="wide",
 )
@@ -64,10 +79,36 @@ st.set_page_config(
 DEPARTMENT_OPTIONS = sorted(ALLOWED_DEPARTMENTS)
 STATUS_OPTIONS = [s.value for s in EmployeeStatus]
 
+_HUB_CSS = """
+<style>
+    .block-container { padding-top: 1.5rem; padding-bottom: 2rem; max-width: 1200px; }
+    div[data-testid="stMetric"] {
+        background: #f7f8fa;
+        border: 1px solid #e6e8eb;
+        border-radius: 10px;
+        padding: 0.75rem 1rem;
+    }
+    div[data-testid="stMetric"] label { color: #5c6570 !important; }
+    h1 { letter-spacing: -0.02em; margin-bottom: 0.15rem !important; }
+    .hub-subtitle { color: #5c6570; font-size: 1.05rem; margin-bottom: 1.25rem; }
+    .hub-section-title { font-size: 1.25rem; font-weight: 600; margin-bottom: 0.35rem; }
+</style>
+"""
+
 
 def _init_session() -> None:
     if "auth_ready" not in st.session_state:
         st.session_state.auth_ready = settings.data_backend == DataBackend.LOCAL
+    if "auth_error" not in st.session_state:
+        st.session_state.auth_error = None
+    if "auth_retry_required" not in st.session_state:
+        st.session_state.auth_retry_required = False
+    if "directory_load_attempted" not in st.session_state:
+        st.session_state.directory_load_attempted = False
+    if "directory_load_error" not in st.session_state:
+        st.session_state.directory_load_error = None
+    if "mutation_notice" not in st.session_state:
+        st.session_state.mutation_notice = None
     if "last_job_id" not in st.session_state:
         st.session_state.last_job_id = None
     if "last_idempotency_key" not in st.session_state:
@@ -82,7 +123,6 @@ def _init_session() -> None:
         st.session_state.service_error = None
     if "show_create" not in st.session_state:
         st.session_state.show_create = False
-    # Inline accordion editor (single active row)
     if "active_edit_employee_id" not in st.session_state:
         st.session_state.active_edit_employee_id = None
     if "edit_session" not in st.session_state:
@@ -121,86 +161,66 @@ def _get_service() -> EmployeeService | None:
 
 
 def _requires_auth() -> bool:
-    return settings.data_backend == DataBackend.FABRIC
+    return fabric_backend_requires_app_auth(settings.data_backend)
 
 
-def render_backend_sidebar(service: EmployeeService | None) -> None:
-    st.sidebar.header("Backend")
-    backend_label = settings.data_backend.value.upper()
-    st.sidebar.markdown(f"**Backend:** `{backend_label}`")
+def _ensure_app_auth() -> bool:
+    """Warm Fabric app credentials once (MI / interactive / client secret).
 
-    if service is None:
-        st.sidebar.error(st.session_state.service_error or "Backend unavailable")
-        st.sidebar.caption("Fabric failures do not fall back to SQLite.")
-        return
-
-    st.sidebar.caption(f"Repository: `{service.backend_name}`")
-    status = service.check_connection()
-    if status.connected:
-        st.sidebar.success("Connection: OK")
-    else:
-        st.sidebar.warning(f"Connection: {status.message}")
-
-    if st.session_state.last_duration is not None:
-        st.sidebar.caption(
-            f"Last operation: {st.session_state.last_duration:.2f}s"
-        )
-    if st.session_state.last_job_id:
-        st.sidebar.caption(f"Last job: `{st.session_state.last_job_id}`")
-    if st.session_state.last_idempotency_key:
-        st.sidebar.caption(
-            f"Last idempotency key: `{st.session_state.last_idempotency_key}`"
-        )
-
-
-def render_auth_sidebar() -> None:
+    This authenticates the *application* to Azure Fabric — not the human visitor.
+    On AUTH_MODE=default, uses DefaultAzureCredential (Managed Identity on Azure).
+    On AUTH_MODE=interactive, may open a browser once for local development.
+    """
     if not _requires_auth():
-        st.sidebar.header("Authentication")
-        st.sidebar.info("LOCAL backend — Entra sign-in not required")
-        return
+        st.session_state.auth_ready = True
+        st.session_state.auth_error = None
+        return True
 
-    st.sidebar.header("Authentication")
-    st.sidebar.caption(
-        f"Mode: `{settings.auth_mode.value}` · "
-        f"Tenant: `{'set' if settings.azure_tenant_id else 'missing'}`"
+    if not should_auto_warm_app_credentials(
+        data_backend=settings.data_backend,
+        auth_ready=bool(st.session_state.auth_ready),
+        auth_retry_required=bool(st.session_state.auth_retry_required),
+    ):
+        return bool(st.session_state.auth_ready) and not bool(
+            st.session_state.auth_retry_required
+        )
+
+    label = (
+        "Connecting to the employee directory..."
+        if settings.auth_mode == AuthMode.DEFAULT
+        else "Signing in to Azure for local development..."
     )
-
-    col_a, col_b = st.sidebar.columns(2)
-    with col_a:
-        if st.button("Sign in", use_container_width=True):
-            try:
-                auth = get_authenticator(settings)
-                sql_info = auth.get_token_info(TokenAudience.FABRIC_SQL)
-                api_info = auth.get_token_info(TokenAudience.FABRIC_API)
-                st.session_state.auth_ready = True
-                st.sidebar.success(
-                    f"Signed in. SQL expires_on={sql_info.expires_on}; "
-                    f"API expires_on={api_info.expires_on}"
-                )
-            except AuthError as exc:
-                st.session_state.auth_ready = False
-                st.sidebar.error(f"Sign-in failed: {exc}")
-            except Exception as exc:  # noqa: BLE001
-                st.session_state.auth_ready = False
-                st.sidebar.error(f"Sign-in failed: {exc}")
-
-    with col_b:
-        if st.button("Sign out", use_container_width=True):
-            reset_authenticator()
-            st.session_state.auth_ready = False
-            st.session_state.employees_df = None
-            clear_editor(st.session_state)  # force-close even if update was in flight
-            st.sidebar.info("Credential cache cleared")
-
-    if st.session_state.auth_ready:
-        st.sidebar.success("Session authenticated")
-    else:
-        st.sidebar.warning("Not authenticated")
+    try:
+        with st.spinner(label):
+            auth = get_authenticator(settings)
+            auth.get_token_info(TokenAudience.FABRIC_SQL)
+            auth.get_token_info(TokenAudience.FABRIC_API)
+        st.session_state.auth_ready = True
+        st.session_state.auth_error = None
+        st.session_state.auth_retry_required = False
+        return True
+    except (AuthError, Exception) as exc:  # noqa: BLE001
+        st.session_state.auth_ready = False
+        st.session_state.auth_retry_required = True
+        st.session_state.auth_error = friendly_auth_error(
+            exc, auth_mode=settings.auth_mode
+        )
+        logger.error("App credential warm-up failed: %s", type(exc).__name__)
+        return False
 
 
 def _ensure_ready() -> bool:
+    if st.session_state.auth_retry_required:
+        st.warning(
+            st.session_state.auth_error
+            or "Application authentication needs to be retried."
+        )
+        return False
     if _requires_auth() and not st.session_state.auth_ready:
-        st.warning("Sign in first (Fabric backend).")
+        st.warning(
+            st.session_state.auth_error
+            or "The application is not connected to the employee directory yet."
+        )
         return False
     return True
 
@@ -210,8 +230,13 @@ def _refresh_directory(
     *,
     search: str | None = None,
     department: str | None = None,
+    show_errors: bool = True,
 ) -> bool:
-    """Load directory into session state. Returns True on success."""
+    """Load directory into session state. Returns True on success.
+
+    On failure the displayed directory is invalidated (no stale rows).
+    AuthError is separated from ordinary read errors.
+    """
     try:
         timed = service.list_employees_dataframe(
             search=search or None,
@@ -219,10 +244,45 @@ def _refresh_directory(
         )
         st.session_state.employees_df = timed.value
         st.session_state.last_duration = timed.duration_seconds
+        st.session_state.directory_load_error = None
+        mark_directory_load_attempted(st.session_state)
         return True
-    except (RepositoryError, AuthError, ValueError) as exc:
-        st.error(f"Directory refresh failed: {exc}")
+    except AuthError as exc:
+        apply_mid_session_auth_failure(
+            st.session_state,
+            error_message=friendly_auth_error(exc, auth_mode=settings.auth_mode),
+        )
+        logger.error("Directory refresh AuthError: %s", type(exc).__name__)
+        if show_errors:
+            st.error(st.session_state.auth_error)
         return False
+    except (RepositoryError, ValueError) as exc:
+        invalidate_directory_on_load_failure(
+            st.session_state, friendly_directory_error(exc)
+        )
+        logger.error("Directory refresh failed: %s", type(exc).__name__)
+        if show_errors:
+            st.error(st.session_state.directory_load_error)
+        return False
+
+
+def _ensure_directory_loaded(service: EmployeeService) -> None:
+    """Initial directory fetch once per session (not on every Streamlit rerun)."""
+    if not should_initial_load_directory(
+        auth_ready=bool(st.session_state.auth_ready),
+        employees_df=st.session_state.employees_df,
+        directory_load_attempted=bool(st.session_state.directory_load_attempted),
+    ):
+        return
+
+    search, dept = _current_filters()
+    with st.spinner("Loading employees..."):
+        _refresh_directory(
+            service,
+            search=search,
+            department=dept,
+            show_errors=False,
+        )
 
 
 def _current_filters() -> tuple[str | None, str | None]:
@@ -245,12 +305,7 @@ def _seed_edit_widget_values(
     *,
     force: bool = False,
 ) -> None:
-    """Set widget keys BEFORE widgets are instantiated (Streamlit rule).
-
-    When ``force`` is False, only fill missing keys so user typing is kept.
-    When ``force`` is True (pending submit / reload seed), overwrite keys
-    before the widgets are created on this run.
-    """
+    """Set widget keys BEFORE widgets are instantiated (Streamlit rule)."""
     mapping = {
         edit_widget_key("name", emp_id, revision): values["name"],
         edit_widget_key("department", emp_id, revision): values["department"],
@@ -271,7 +326,6 @@ def _render_inline_editor(service: EmployeeService, emp_id: int) -> None:
     revision = int(st.session_state.edit_form_revision or 0)
     busy = editor_controls_locked(st.session_state)
     display = form_display_values(st.session_state, session)
-    # Must run before any widget with these keys; never assign after instantiate.
     _seed_edit_widget_values(
         emp_id,
         revision,
@@ -281,8 +335,8 @@ def _render_inline_editor(service: EmployeeService, emp_id: int) -> None:
 
     with st.container(border=True):
         st.caption(
-            "Inline edit — version captured at open (OCC expected_version). "
-            "Not refreshed before submit."
+            "Editing this employee — updates use the version shown below "
+            "to prevent conflicting changes."
         )
         if busy:
             st.info("Updating employee...")
@@ -297,16 +351,15 @@ def _render_inline_editor(service: EmployeeService, emp_id: int) -> None:
             )
         with r2:
             st.text_input(
-                "Version (read-only)",
+                "Version",
                 value=str(session.expected_version),
                 disabled=True,
                 key=edit_widget_key("ver_ro", emp_id, revision),
-                help="Captured at edit open; used as expected_version on Update.",
+                help="Captured when edit opened; used for conflict detection.",
             )
 
         form_key = edit_form_key(emp_id, revision)
         with st.form(form_key, clear_on_submit=False):
-            # Values come from session_state keys seeded above (no value=/index=).
             name = st.text_input(
                 "Name",
                 key=edit_widget_key("name", emp_id, revision),
@@ -334,7 +387,7 @@ def _render_inline_editor(service: EmployeeService, emp_id: int) -> None:
             col_u, col_c = st.columns(2)
             with col_u:
                 submitted = st.form_submit_button(
-                    "Update",
+                    "Save changes",
                     type="primary",
                     use_container_width=True,
                     disabled=busy,
@@ -351,7 +404,6 @@ def _render_inline_editor(service: EmployeeService, emp_id: int) -> None:
                 st.rerun()
 
         if submitted and not busy:
-            # Phase 1: lock immediately, then rerun so disabled UI paints first
             if not _ensure_ready():
                 return
             if queue_inline_update(
@@ -362,17 +414,13 @@ def _render_inline_editor(service: EmployeeService, emp_id: int) -> None:
                 salary=int(salary),
                 status=str(status),
             ):
-                # Do not write widget keys here — widgets already exist this run.
-                # pending_update + next-run pre-widget seed preserve values.
                 st.rerun()
             else:
                 st.warning("Update already in progress.")
 
-        # Phase 2: after rerun, controls are locked; run the repository call
         if should_execute_pending_update(st.session_state, emp_id):
             _execute_pending_update(service, session)
 
-        # Errors / OCC reload stay inside this expanded block (unlocked)
         if (
             st.session_state.edit_error
             and is_editor_open_for(st.session_state, emp_id)
@@ -388,7 +436,7 @@ def _render_inline_editor(service: EmployeeService, emp_id: int) -> None:
             and not editor_controls_locked(st.session_state)
         ):
             if st.button(
-                "Reload Latest",
+                "Reload latest",
                 key=f"reload_latest_{emp_id}",
                 use_container_width=False,
             ):
@@ -420,8 +468,20 @@ def _execute_pending_update(
             version=timed.value.version,
             duration_seconds=timed.duration_seconds,
         )
+        record_mutation_notice(
+            st.session_state,
+            operation="update",
+            message=(
+                f"Updated employee {timed.value.employee_id} "
+                f"(version {timed.value.version})."
+            ),
+            employee_id=timed.value.employee_id,
+            version=timed.value.version,
+            job_id=timed.job_id or st.session_state.last_job_id,
+        )
         search, dept = _current_filters()
-        _refresh_directory(service, search=search, department=dept)
+        _refresh_directory(service, search=search, department=dept, show_errors=False)
+        # Never re-run the update — only directory reload may be retried.
         st.rerun()
     except ConcurrencyConflictError as exc:
         apply_update_failure(
@@ -431,7 +491,7 @@ def _execute_pending_update(
             is_conflict=True,
         )
         search, dept = _current_filters()
-        _refresh_directory(service, search=search, department=dept)
+        _refresh_directory(service, search=search, department=dept, show_errors=False)
         st.rerun()
     except EmployeeNotFoundError as exc:
         apply_update_failure(st.session_state, error_message=str(exc))
@@ -441,12 +501,22 @@ def _execute_pending_update(
         apply_update_failure(
             st.session_state,
             error_message=(
-                f"Update pending verification / UNKNOWN (job_id={exc.job_id}). "
+                f"Update is still being verified (reference={exc.job_id}). "
                 "Re-check before retrying."
             ),
         )
         st.rerun()
-    except (RepositoryError, AuthError, ValueError) as exc:
+    except AuthError as exc:
+        apply_update_failure(
+            st.session_state,
+            error_message=friendly_auth_error(exc, auth_mode=settings.auth_mode),
+        )
+        apply_mid_session_auth_failure(
+            st.session_state,
+            error_message=friendly_auth_error(exc, auth_mode=settings.auth_mode),
+        )
+        st.rerun()
+    except (RepositoryError, ValueError) as exc:
         apply_update_failure(
             st.session_state,
             error_message=f"Update failed: {exc}",
@@ -481,14 +551,22 @@ def _handle_reload_latest(service: EmployeeService, emp_id: int) -> None:
 
 
 def render_employee_directory(service: EmployeeService) -> None:
-    st.header("Employee Directory")
+    st.markdown('<p class="hub-section-title">Employee Directory</p>', unsafe_allow_html=True)
+    st.caption("Search, filter, and manage employees.")
 
     col_search, col_dept, col_actions = st.columns([3, 2, 2])
     with col_search:
-        search = st.text_input("Search (name or employee id)", value="", key="dir_search")
+        search = st.text_input(
+            "Search",
+            value="",
+            key="dir_search",
+            placeholder="Name or employee ID",
+            label_visibility="collapsed",
+        )
+        st.caption("Search by name or employee ID")
     with col_dept:
         department = st.selectbox(
-            "Department filter",
+            "Department",
             options=["All", *DEPARTMENT_OPTIONS],
             index=0,
             key="dir_department",
@@ -497,9 +575,13 @@ def render_employee_directory(service: EmployeeService) -> None:
         st.write("")
         b1, b2 = st.columns(2)
         with b1:
-            refresh_clicked = st.button("Refresh", type="primary", use_container_width=True)
+            refresh_clicked = st.button(
+                "Refresh", use_container_width=True
+            )
         with b2:
-            create_clicked = st.button("Add Employee", use_container_width=True)
+            create_clicked = st.button(
+                "Add employee", type="primary", use_container_width=True
+            )
 
     if create_clicked:
         if editor_controls_locked(st.session_state):
@@ -513,17 +595,67 @@ def render_employee_directory(service: EmployeeService) -> None:
         if editor_controls_locked(st.session_state):
             st.warning("Wait for the in-progress update to finish.")
         elif _ensure_ready():
+            prepare_retry_directory_load(st.session_state)
+            clear_mutation_notice(st.session_state)
             dept = None if department == "All" else department
-            _refresh_directory(service, search=search or None, department=dept)
+            with st.spinner("Refreshing employees..."):
+                _refresh_directory(
+                    service, search=search or None, department=dept
+                )
+
+    notice = st.session_state.mutation_notice
+    if notice:
+        st.success(notice["message"])
+        if notice.get("job_id"):
+            st.caption(f"Reference: `{notice['job_id']}`")
+
+    if st.session_state.auth_retry_required:
+        st.error(
+            st.session_state.auth_error
+            or "Application authentication failed."
+        )
+        if st.button("Retry connection", key="dir_retry_auth"):
+            prepare_retry_connection(st.session_state)
+            st.rerun()
+        return
+
+    if st.session_state.directory_load_error and st.session_state.employees_df is None:
+        st.error(st.session_state.directory_load_error)
+        st.info(
+            "Retry reloads the employee list only — it does not repeat "
+            "create or update."
+        )
+        if st.button("Retry", key="dir_retry_load"):
+            prepare_retry_directory_load(st.session_state)
+            with st.spinner("Loading employees..."):
+                search_f, dept_f = _current_filters()
+                _refresh_directory(
+                    service, search=search_f, department=dept_f, show_errors=False
+                )
+            st.rerun()
+        return
 
     df = st.session_state.employees_df
     if df is None:
-        st.caption("Click **Refresh** to load the employee directory.")
+        st.info("Preparing the employee directory…")
         return
 
-    st.caption(f"{len(df)} employee(s)")
-    if st.session_state.last_duration is not None:
-        st.caption(f"Last load: {st.session_state.last_duration:.2f}s")
+    # Directory is current — clear one-shot mutation banner after a successful load.
+    if notice:
+        clear_mutation_notice(st.session_state)
+
+    summary = directory_summary(df)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Employees", summary.total)
+    m2.metric("Active", summary.active)
+    m3.metric("Departments", summary.departments)
+    m4.metric(
+        "Last load",
+        f"{st.session_state.last_duration:.1f}s"
+        if st.session_state.last_duration is not None
+        else "—",
+    )
+    st.write("")
 
     if len(df) == 0:
         st.info("No employees match the current filters.")
@@ -555,12 +687,8 @@ def render_employee_directory(service: EmployeeService) -> None:
                 elif editor_controls_locked(st.session_state):
                     st.warning("Wait for the in-progress update to finish.")
 
-        # Success message only near the updated row (not duplicated elsewhere)
         row_success = st.session_state.row_success
-        if (
-            row_success
-            and int(row_success.get("employee_id", -1)) == emp_id
-        ):
+        if row_success and int(row_success.get("employee_id", -1)) == emp_id:
             st.success(row_success["message"])
 
         if is_editor_open_for(st.session_state, emp_id):
@@ -574,16 +702,10 @@ def render_create_employee(service: EmployeeService) -> None:
         return
 
     st.divider()
-    st.header("Add Employee")
-    if settings.data_backend == DataBackend.FABRIC:
-        st.caption(
-            "Fabric writes use Notebook REST (Delta INSERT/MERGE). "
-            "SQL analytics endpoint is read-only."
-        )
-    else:
-        st.caption("LOCAL writes persist to SQLite.")
+    st.markdown('<p class="hub-section-title">Add employee</p>', unsafe_allow_html=True)
+    st.caption("Create a new employee record in the directory.")
 
-    if st.button("Close create form"):
+    if st.button("Close"):
         st.session_state.show_create = False
         st.rerun()
 
@@ -599,8 +721,8 @@ def render_create_employee(service: EmployeeService) -> None:
         pass
     elif st.session_state.pending_create_employee_id:
         st.error(
-            "A create job is still unresolved (UNKNOWN). "
-            "Use **Reconcile pending create job** below — do not submit another create."
+            "A previous create is still unresolved. "
+            "Use **Check pending create** below — do not submit another create."
         )
     elif not _ensure_ready():
         pass
@@ -613,10 +735,10 @@ def render_create_employee(service: EmployeeService) -> None:
         and st.session_state.pending_create_employee_id
     ):
         st.info(
-            f"Pending create: employee_id={st.session_state.pending_create_employee_id}, "
-            f"job_id=`{st.session_state.last_job_id}`"
+            f"Pending create for employee "
+            f"{st.session_state.pending_create_employee_id}."
         )
-        if st.button("Reconcile pending create job"):
+        if st.button("Check pending create"):
             try:
                 timed = service.reconcile_create(
                     job_id=st.session_state.last_job_id,
@@ -626,16 +748,27 @@ def render_create_employee(service: EmployeeService) -> None:
                 st.session_state.pending_create_employee_id = None
                 st.session_state.last_duration = timed.duration_seconds
                 st.success(
-                    f"Reconciled employee_id={timed.value.employee_id} "
-                    f"v{timed.value.version}"
+                    f"Employee {timed.value.employee_id} is ready "
+                    f"(version {timed.value.version})."
                 )
-                _refresh_directory(service)
+                search, dept = _current_filters()
+                _refresh_directory(
+                    service, search=search, department=dept, show_errors=False
+                )
             except WriteStateUnknownError as exc:
-                st.warning(f"Still UNKNOWN: {exc}")
+                st.warning(f"Still pending verification: {exc}")
             except DuplicateEmployeeError as exc:
                 st.error(str(exc))
-            except (RepositoryError, AuthError, ValueError) as exc:
-                st.error(f"Reconcile failed: {exc}")
+            except AuthError as exc:
+                apply_mid_session_auth_failure(
+                    st.session_state,
+                    error_message=friendly_auth_error(
+                        exc, auth_mode=settings.auth_mode
+                    ),
+                )
+                st.error(st.session_state.auth_error)
+            except (RepositoryError, ValueError) as exc:
+                st.error(f"Could not verify create: {exc}")
 
 
 def _submit_create(
@@ -659,45 +792,88 @@ def _submit_create(
         st.session_state.last_idempotency_key = timed.idempotency_key
         st.session_state.last_job_id = timed.job_id
         st.session_state.show_create = False
-        st.success(
-            f"Created employee_id={timed.value.employee_id} "
-            f"v{timed.value.version} ({timed.duration_seconds:.2f}s)"
+        record_mutation_notice(
+            st.session_state,
+            operation="create",
+            message=(
+                f"Created employee {timed.value.employee_id} "
+                f"(version {timed.value.version})."
+            ),
+            employee_id=timed.value.employee_id,
+            version=timed.value.version,
+            job_id=timed.job_id,
+            idempotency_key=timed.idempotency_key,
         )
-        _refresh_directory(service)
+        search, dept = _current_filters()
+        # Directory reload only — never re-submit the create on failure.
+        _refresh_directory(
+            service, search=search, department=dept, show_errors=False
+        )
     except WriteStateUnknownError as exc:
         st.session_state.last_job_id = exc.job_id
         st.session_state.last_idempotency_key = exc.idempotency_key
         st.session_state.pending_create_employee_id = exc.employee_id or int(employee_id)
         st.warning(
-            f"Create pending verification / UNKNOWN (job_id={exc.job_id}). "
-            "Do not resubmit — use Reconcile below."
+            "Create is still being verified. Do not resubmit — "
+            "use Check pending create."
         )
     except DuplicateEmployeeError as exc:
         st.error(str(exc))
-    except (RepositoryError, AuthError, ValueError) as exc:
+    except AuthError as exc:
+        apply_mid_session_auth_failure(
+            st.session_state,
+            error_message=friendly_auth_error(exc, auth_mode=settings.auth_mode),
+        )
+        st.error(st.session_state.auth_error)
+    except (RepositoryError, ValueError) as exc:
         st.error(f"Create failed: {exc}")
 
 
 def main() -> None:
     _init_session()
-    st.title("Employees POC")
-    st.caption("Streamlit ↔ EmployeeService ↔ LOCAL SQLite | FABRIC Lakehouse")
+    st.markdown(_HUB_CSS, unsafe_allow_html=True)
+
+    st.title("Employee Hub")
+    st.markdown(
+        '<p class="hub-subtitle">Employee Management</p>',
+        unsafe_allow_html=True,
+    )
+
+    caption = auth_mode_caption(settings.auth_mode, settings.data_backend)
+    if caption:
+        st.caption(caption)
 
     service = _get_service()
-    render_backend_sidebar(service)
-    render_auth_sidebar()
-
     if service is None:
         st.error(
-            st.session_state.service_error
-            or "Backend could not be initialized."
+            "The employee directory is temporarily unavailable. "
+            "Please try again shortly or contact the demo host."
         )
-        st.info(
-            "Set `DATA_BACKEND=local` for SQLite, or configure Fabric variables "
-            "for `DATA_BACKEND=fabric`. Failures never fall back silently."
-        )
+        if st.session_state.service_error:
+            logger.error("Service init failed: %s", st.session_state.service_error)
         return
 
+    if st.session_state.auth_retry_required or not _ensure_app_auth():
+        notice = st.session_state.mutation_notice
+        if notice:
+            st.success(notice["message"])
+            if notice.get("job_id"):
+                st.caption(f"Reference: `{notice['job_id']}`")
+            st.info(
+                "The change was saved, but the directory could not be reloaded "
+                "because application authentication failed. Retry connection "
+                "reloads credentials and the list — it does not repeat the change."
+            )
+        st.error(
+            st.session_state.auth_error
+            or "Could not connect to the employee directory."
+        )
+        if st.button("Retry connection", key="main_retry_auth"):
+            prepare_retry_connection(st.session_state)
+            st.rerun()
+        return
+
+    _ensure_directory_loaded(service)
     render_employee_directory(service)
     render_create_employee(service)
 

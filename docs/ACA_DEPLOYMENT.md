@@ -177,13 +177,27 @@ publishing them in public docs or client-side code.
 
 | Mode | Where | Behavior |
 |------|--------|----------|
-| `interactive` | Local laptop | `InteractiveBrowserCredential` — browser sign-in (unchanged) |
-| `default` | ACA / Docker | `DefaultAzureCredential` with **interactive browser excluded** — uses managed identity (and other non-interactive chain members) |
+| `interactive` | Local laptop | `InteractiveBrowserCredential` — browser sign-in may open **once** on first load (local only) |
+| `default` | ACA / Docker / App Service | `DefaultAzureCredential` with **interactive browser excluded** — Managed Identity (and other non-interactive chain members). No Sign in button. |
 | `client_secret` | Optional automation | Service principal + secret (store secret in ACA Secrets) |
 
-In the Streamlit sidebar, Fabric still requires clicking **Sign in** once per
-session. That action acquires SQL + API tokens via the configured credential
-(no browser when `AUTH_MODE=default` and MI is available).
+### Automatic application authentication (Employee Hub)
+
+With `AUTH_MODE=default`, the Employee Hub **automatically** warms Fabric SQL and
+API tokens via Managed Identity / `DefaultAzureCredential` when the page loads.
+There is **no** sidebar Sign in / Sign out flow.
+
+**Managed Identity authenticates the application to Fabric, not the human
+visitor.** Anyone who can open the application URL can use employee create /
+read / update under the **application’s** Fabric permissions.
+
+Before sharing beyond a controlled demo audience, restrict access with
+**private network** controls (e.g. VNet / private endpoint / IP restrictions)
+and/or **Microsoft Entra authentication on App Service** (Easy Auth). Do not
+treat a successful MI connection as end-user login.
+
+Local development still uses `AUTH_MODE=interactive` when browser sign-in is
+required; do **not** set `AUTH_MODE=interactive` on Container Apps or App Service.
 
 ---
 
@@ -220,10 +234,10 @@ sufficient for Fabric item access.
 
 ## 6. Post-deploy verification
 
-1. Open the Container App **Application URL**.
-2. Sidebar: backend should show **FABRIC**; click **Sign in**.
-3. **Refresh** Employee Directory (SQL read).
-4. **Edit** → **Update** a non-critical row (notebook write + OCC).
+1. Open the Container App **Application URL** (ensure network / Entra access is restricted for demos).
+2. Confirm the Employee Hub loads employees automatically (no Sign in click; MI warms app credentials).
+3. Optional **Refresh** reloads the directory; filters still apply on Refresh.
+4. **Edit** → **Save changes** on a non-critical row (write path + OCC).
 5. Confirm conflict behavior still surfaces on stale `expected_version`.
 6. Hit `https://<app-fqdn>/_stcore/health` → expect HTTP 200.
 
