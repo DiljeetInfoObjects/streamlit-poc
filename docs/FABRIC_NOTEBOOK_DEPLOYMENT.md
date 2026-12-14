@@ -142,7 +142,7 @@ Content-Type: application/json
 2. Select the POC Lakehouse (the one whose SQL analytics endpoint you will put in `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`).
 3. Set it as the **default lakehouse** for the notebook so unqualified / schema-qualified Spark table names resolve to that Lakehouse catalog.
 4. Confirm you can see (or will create) schemas under that Lakehouse.
-5. Copy the Lakehouse GUID into `FABRIC_LAKEHOUSE_ID` (recommended).
+5. Copy the Lakehouse **artifact** GUID into `FABRIC_LAKEHOUSE_ID` (recommended). This is the Lakehouse item ID in the workspace — **not** the SQL Analytics Endpoint GUID. SQL reads keep using `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`; those settings stay separate.
 
 Without a default lakehouse, `saveAsTable("dbo.employees")` and `DeltaTable.forName` may fail or write to an unexpected catalog.
 
@@ -590,12 +590,14 @@ Treat **`notebooks/upsert_employees.py` in git** as the contract source of truth
 DATA_BACKEND=fabric
 FABRIC_WORKSPACE_ID=<workspace guid>
 FABRIC_NOTEBOOK_ID=<notebook item guid>
-FABRIC_LAKEHOUSE_ID=<lakehouse guid>
+FABRIC_LAKEHOUSE_ID=<lakehouse artifact guid>
 FABRIC_SQL_SERVER=<….datawarehouse.fabric.microsoft.com>
 FABRIC_SQL_DATABASE=<lakehouse display name>
 FABRIC_SCHEMA=dbo
 FABRIC_EMPLOYEES_TABLE=employees
 ```
+
+`FABRIC_LAKEHOUSE_ID` must be the Lakehouse item GUID (OneLake path root). Do **not** paste the SQL Analytics Endpoint GUID there — that endpoint is configured only via `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`.
 
 Only switch Streamlit to `DATA_BACKEND=fabric` after §7 passes.
 

@@ -61,7 +61,9 @@ class Settings(BaseSettings):
 
     # --- Fabric resources ---
     fabric_workspace_id: Optional[str] = Field(default=None, alias="FABRIC_WORKSPACE_ID")
+    # Lakehouse artifact GUID (OneLake), not the SQL Analytics Endpoint GUID.
     fabric_lakehouse_id: Optional[str] = Field(default=None, alias="FABRIC_LAKEHOUSE_ID")
+    # SQL Analytics Endpoint host / database name (reads); distinct from lakehouse_id.
     fabric_sql_server: Optional[str] = Field(default=None, alias="FABRIC_SQL_SERVER")
     fabric_sql_database: Optional[str] = Field(default=None, alias="FABRIC_SQL_DATABASE")
     fabric_schema: str = Field(default="dbo", alias="FABRIC_SCHEMA")

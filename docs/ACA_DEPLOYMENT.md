@@ -141,9 +141,9 @@ Prefer **Secret** references for anything sensitive.
 | `AUTH_MODE` | No | `default` (managed identity). Image also defaults this. |
 | `AZURE_TENANT_ID` | No* | Entra tenant GUID |
 | `FABRIC_WORKSPACE_ID` | No* | Workspace GUID |
-| `FABRIC_LAKEHOUSE_ID` | No* | Lakehouse GUID |
-| `FABRIC_SQL_SERVER` | No* | `*.datawarehouse.fabric.microsoft.com` |
-| `FABRIC_SQL_DATABASE` | No* | Lakehouse / SQL database name |
+| `FABRIC_LAKEHOUSE_ID` | No* | Lakehouse **artifact** GUID (OneLake root). Not the SQL Analytics Endpoint GUID. |
+| `FABRIC_SQL_SERVER` | No* | SQL Analytics Endpoint host (`*.datawarehouse.fabric.microsoft.com`) |
+| `FABRIC_SQL_DATABASE` | No* | Lakehouse / SQL database name (display name) |
 | `FABRIC_SCHEMA` | No | Default `dbo` |
 | `FABRIC_EMPLOYEES_TABLE` | No | Default `employees` |
 | `FABRIC_NOTEBOOK_ID` | No* | Notebook item GUID |

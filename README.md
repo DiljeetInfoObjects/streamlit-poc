@@ -104,14 +104,17 @@ Required when `DATA_BACKEND=fabric`:
 AZURE_TENANT_ID=
 AZURE_CLIENT_ID=
 AUTH_MODE=interactive
-FABRIC_SQL_SERVER=          # host only, *.datawarehouse.fabric.microsoft.com
+FABRIC_SQL_SERVER=          # SQL Analytics Endpoint host (*.datawarehouse.fabric.microsoft.com)
 FABRIC_SQL_DATABASE=        # usually Lakehouse display name
 FABRIC_WORKSPACE_ID=
 FABRIC_NOTEBOOK_ID=
-FABRIC_LAKEHOUSE_ID=        # recommended
+FABRIC_LAKEHOUSE_ID=        # Lakehouse *artifact* GUID (not the SQL Analytics Endpoint GUID)
 FABRIC_SCHEMA=dbo
 FABRIC_EMPLOYEES_TABLE=employees
 ```
+
+`FABRIC_LAKEHOUSE_ID` is the Lakehouse item GUID used for OneLake paths and optional notebook job context.  
+`FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE` target the separate SQL Analytics Endpoint for ODBC reads — do not put that endpoint’s GUID in `FABRIC_LAKEHOUSE_ID`.
 
 Also required on the host for SQL reads: **Microsoft ODBC Driver 18**.
 
@@ -121,7 +124,7 @@ Also required on the host for SQL reads: **Microsoft ODBC Driver 18**.
 2. Lakehouse + `dbo.employees` Delta table  
 3. Seed data (notebook `seed_sample_data` or equivalent)  
 4. Publish `upsert_employees` notebook (from `notebooks/upsert_employees.py`) with default lakehouse  
-5. Collect workspace / lakehouse / notebook / SQL server / database IDs  
+5. Collect workspace / **Lakehouse artifact** / notebook IDs, plus SQL server hostname and database name (SQL endpoint ≠ Lakehouse GUID)  
 
 See earlier milestone docs for Entra app `Fabric-Streamlit-POC` (public client, delegated SQL + Notebook scopes). Do not commit secrets.
 
