@@ -1,0 +1,19 @@
+# Application
+streamlit>=1.32.0,<2.0.0
+pandas>=2.1.0,<3.0.0
+python-dotenv>=1.0.0,<2.0.0
+pydantic>=2.5.0,<3.0.0
+pydantic-settings>=2.1.0,<3.0.0
+requests>=2.31.0,<3.0.0
+
+# Azure / Microsoft Entra authentication
+azure-identity>=1.15.0,<2.0.0
+azure-core>=1.29.0,<2.0.0
+
+# Fabric SQL analytics endpoint (read path)
+# Requires Microsoft ODBC Driver 18 installed on the host/container
+pyodbc>=5.0.0,<6.0.0
+
+# Development / tests
+pytest>=8.0.0,<9.0.0
+pytest-mock>=3.12.0,<4.0.0

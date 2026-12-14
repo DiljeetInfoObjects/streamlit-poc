@@ -1,0 +1,138 @@
+"""Application configuration loaded from environment variables."""
+
+from __future__ import annotations
+
+from enum import Enum
+from functools import lru_cache
+from typing import Optional
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class AuthMode(str, Enum):
+    """Supported authentication strategies."""
+
+    INTERACTIVE = "interactive"
+    DEFAULT = "default"
+    CLIENT_SECRET = "client_secret"
+
+
+class DataBackend(str, Enum):
+    """Selectable employee data backends."""
+
+    LOCAL = "local"
+    FABRIC = "fabric"
+
+
+class Settings(BaseSettings):
+    """Central settings for the Fabric + Streamlit POC.
+
+    Values are read from environment variables and optional ``.env`` files.
+    No workspace, lakehouse, tenant, or secret values are hardcoded.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # --- Backend selection ---
+    data_backend: DataBackend = Field(default=DataBackend.LOCAL, alias="DATA_BACKEND")
+    sqlite_db_path: str = Field(default="data/employees.db", alias="SQLITE_DB_PATH")
+
+    # --- Entra / Azure ---
+    azure_tenant_id: Optional[str] = Field(default=None, alias="AZURE_TENANT_ID")
+    azure_client_id: Optional[str] = Field(default=None, alias="AZURE_CLIENT_ID")
+    azure_client_secret: Optional[str] = Field(default=None, alias="AZURE_CLIENT_SECRET")
+    auth_mode: AuthMode = Field(default=AuthMode.INTERACTIVE, alias="AUTH_MODE")
+
+    # --- Token audiences (separate for SQL vs REST) ---
+    fabric_api_scope: str = Field(
+        default="https://api.fabric.microsoft.com/.default",
+        alias="FABRIC_API_SCOPE",
+    )
+    fabric_sql_scope: str = Field(
+        default="https://database.windows.net/.default",
+        alias="FABRIC_SQL_SCOPE",
+    )
+
+    # --- Fabric resources ---
+    fabric_workspace_id: Optional[str] = Field(default=None, alias="FABRIC_WORKSPACE_ID")
+    fabric_lakehouse_id: Optional[str] = Field(default=None, alias="FABRIC_LAKEHOUSE_ID")
+    fabric_sql_server: Optional[str] = Field(default=None, alias="FABRIC_SQL_SERVER")
+    fabric_sql_database: Optional[str] = Field(default=None, alias="FABRIC_SQL_DATABASE")
+    fabric_schema: str = Field(default="dbo", alias="FABRIC_SCHEMA")
+    fabric_employees_table: str = Field(default="employees", alias="FABRIC_EMPLOYEES_TABLE")
+    fabric_notebook_id: Optional[str] = Field(default=None, alias="FABRIC_NOTEBOOK_ID")
+
+    fabric_job_poll_interval_seconds: int = Field(
+        default=5, alias="FABRIC_JOB_POLL_INTERVAL_SECONDS", ge=1
+    )
+    fabric_job_poll_timeout_seconds: int = Field(
+        default=300, alias="FABRIC_JOB_POLL_TIMEOUT_SECONDS", ge=10
+    )
+
+    # --- App ---
+    log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+    streamlit_server_port: int = Field(default=8501, alias="STREAMLIT_SERVER_PORT")
+    streamlit_server_address: str = Field(default="0.0.0.0", alias="STREAMLIT_SERVER_ADDRESS")
+
+    @field_validator("auth_mode", "data_backend", mode="before")
+    @classmethod
+    def normalize_enums(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @property
+    def employees_qualified_name(self) -> str:
+        """Return schema-qualified table name for SQL (quoted identifiers)."""
+        schema = self.fabric_schema.replace("]", "]]")
+        table = self.fabric_employees_table.replace("]", "]]")
+        return f"[{schema}].[{table}]"
+
+    def require_sql_config(self) -> None:
+        """Raise if SQL read configuration is incomplete."""
+        missing = [
+            name
+            for name, value in (
+                ("FABRIC_SQL_SERVER", self.fabric_sql_server),
+                ("FABRIC_SQL_DATABASE", self.fabric_sql_database),
+                ("AZURE_TENANT_ID", self.azure_tenant_id),
+            )
+            if not value
+        ]
+        if missing:
+            raise ValueError(
+                "Missing required SQL configuration: " + ", ".join(missing)
+            )
+
+    def require_write_config(self) -> None:
+        """Raise if notebook write configuration is incomplete."""
+        missing = [
+            name
+            for name, value in (
+                ("FABRIC_WORKSPACE_ID", self.fabric_workspace_id),
+                ("FABRIC_NOTEBOOK_ID", self.fabric_notebook_id),
+                ("AZURE_TENANT_ID", self.azure_tenant_id),
+            )
+            if not value
+        ]
+        if missing:
+            raise ValueError(
+                "Missing required write configuration: " + ", ".join(missing)
+            )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return a cached Settings instance."""
+    return Settings()
+
+
+def clear_settings_cache() -> None:
+    """Clear the settings cache (useful in tests)."""
+    get_settings.cache_clear()
