@@ -1,18 +1,21 @@
-"""Direct OneLake Delta writes via delta-rs (Phase 1 — not wired into repository).
+"""Direct OneLake Delta writes via delta-rs.
 
-Read path remains SQL Analytics. Notebook writes remain the production fallback
-until a feature flag integrates this writer into ``FabricEmployeeRepository``.
+Selected by ``FABRIC_WRITE_MODE=delta_rs`` in ``FabricEmployeeRepository``.
+Default production mode remains ``notebook`` (FabricWriteService).
 
-Atomicity limitation
---------------------
+Read path remains SQL Analytics. This module never falls back to the notebook
+writer or SQLite, and the repository must not auto-retry delta-rs failures
+through notebooks.
+
+Atomicity / concurrency limitations
+-----------------------------------
 Create touches **two** Delta tables (``employee_create_keys`` then
 ``employees``) in **separate** commits. There is no cross-table transaction.
 A crash or concurrent writer between those commits can leave an idempotency
 key claimed without a matching employee row (or the reverse under races).
 Delta does **not** enforce primary-key uniqueness on ``employee_id``; this
 writer checks existence then merges, which is best-effort under concurrency.
-
-This module never falls back to the notebook writer or SQLite.
+Do not run notebook and delta_rs writers against the same tables concurrently.
 """
 
 from __future__ import annotations

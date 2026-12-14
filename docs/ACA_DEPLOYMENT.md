@@ -147,6 +147,7 @@ Prefer **Secret** references for anything sensitive.
 | `FABRIC_SCHEMA` | No | Default `dbo` |
 | `FABRIC_EMPLOYEES_TABLE` | No | Default `employees` |
 | `FABRIC_NOTEBOOK_ID` | No* | Notebook item GUID |
+| `FABRIC_WRITE_MODE` | No | `notebook` (default, production) or experimental `delta_rs`. Do not enable `delta_rs` in production without review. |
 | `FABRIC_API_SCOPE` | No | Default `https://api.fabric.microsoft.com/.default` |
 | `FABRIC_SQL_SCOPE` | No | Default `https://database.windows.net/.default` |
 | `FABRIC_JOB_POLL_INTERVAL_SECONDS` | No | Optional (default `5`) |

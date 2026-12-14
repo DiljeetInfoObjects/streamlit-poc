@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from config.settings import AuthMode, Settings, clear_settings_cache
+from pydantic import ValidationError
+
+from config.settings import AuthMode, FabricWriteMode, Settings, clear_settings_cache
 
 
 @pytest.fixture(autouse=True)
@@ -21,8 +23,25 @@ def test_defaults():
     assert s.sqlite_db_path == "data/employees.db"
     assert s.fabric_schema == "dbo"
     assert s.fabric_employees_table == "employees"
+    assert s.fabric_write_mode == FabricWriteMode.NOTEBOOK
     assert "api.fabric.microsoft.com" in s.fabric_api_scope
     assert "database.windows.net" in s.fabric_sql_scope
+
+
+def test_fabric_write_mode_rejects_unsupported():
+    with pytest.raises(ValidationError, match="FABRIC_WRITE_MODE"):
+        Settings(_env_file=None, FABRIC_WRITE_MODE="spark")
+
+
+def test_require_write_config_delta_rs_needs_lakehouse():
+    s = Settings(
+        _env_file=None,
+        AZURE_TENANT_ID="t",
+        FABRIC_WORKSPACE_ID="ws",
+        FABRIC_WRITE_MODE="delta_rs",
+    )
+    with pytest.raises(ValueError, match="FABRIC_LAKEHOUSE_ID"):
+        s.require_write_config()
 
 
 def test_qualified_table_name_escapes_brackets():

@@ -25,6 +25,20 @@ class DataBackend(str, Enum):
     FABRIC = "fabric"
 
 
+class FabricWriteMode(str, Enum):
+    """Fabric write path selection (feature flag).
+
+    ``notebook`` (default): RunNotebook jobs via FabricWriteService.
+    ``delta_rs``: direct OneLake writes via FabricDeltaWriteService (experimental).
+    """
+
+    NOTEBOOK = "notebook"
+    DELTA_RS = "delta_rs"
+
+
+_ALLOWED_FABRIC_WRITE_MODES = frozenset(m.value for m in FabricWriteMode)
+
+
 class Settings(BaseSettings):
     """Central settings for the Fabric + Streamlit POC.
 
@@ -70,6 +84,11 @@ class Settings(BaseSettings):
     fabric_employees_table: str = Field(default="employees", alias="FABRIC_EMPLOYEES_TABLE")
     fabric_notebook_id: Optional[str] = Field(default=None, alias="FABRIC_NOTEBOOK_ID")
 
+    # Write path feature flag — default keeps production notebook behavior.
+    fabric_write_mode: FabricWriteMode = Field(
+        default=FabricWriteMode.NOTEBOOK, alias="FABRIC_WRITE_MODE"
+    )
+
     fabric_job_poll_interval_seconds: int = Field(
         default=5, alias="FABRIC_JOB_POLL_INTERVAL_SECONDS", ge=1
     )
@@ -87,6 +106,22 @@ class Settings(BaseSettings):
     def normalize_enums(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().lower()
+        return value
+
+    @field_validator("fabric_write_mode", mode="before")
+    @classmethod
+    def normalize_fabric_write_mode(cls, value: object) -> object:
+        if isinstance(value, FabricWriteMode):
+            return value
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if cleaned not in _ALLOWED_FABRIC_WRITE_MODES:
+                raise ValueError(
+                    f"Unsupported FABRIC_WRITE_MODE={value!r}. "
+                    f"Allowed values: {', '.join(sorted(_ALLOWED_FABRIC_WRITE_MODES))} "
+                    f"(default: notebook)."
+                )
+            return cleaned
         return value
 
     @property
@@ -113,16 +148,20 @@ class Settings(BaseSettings):
             )
 
     def require_write_config(self) -> None:
-        """Raise if notebook write configuration is incomplete."""
-        missing = [
-            name
-            for name, value in (
+        """Raise if Fabric write configuration is incomplete for the active mode."""
+        if self.fabric_write_mode == FabricWriteMode.DELTA_RS:
+            required = (
+                ("FABRIC_WORKSPACE_ID", self.fabric_workspace_id),
+                ("FABRIC_LAKEHOUSE_ID", self.fabric_lakehouse_id),
+                ("AZURE_TENANT_ID", self.azure_tenant_id),
+            )
+        else:
+            required = (
                 ("FABRIC_WORKSPACE_ID", self.fabric_workspace_id),
                 ("FABRIC_NOTEBOOK_ID", self.fabric_notebook_id),
                 ("AZURE_TENANT_ID", self.azure_tenant_id),
             )
-            if not value
-        ]
+        missing = [name for name, value in required if not value]
         if missing:
             raise ValueError(
                 "Missing required write configuration: " + ", ".join(missing)

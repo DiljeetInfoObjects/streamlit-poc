@@ -109,9 +109,14 @@ FABRIC_SQL_DATABASE=        # usually Lakehouse display name
 FABRIC_WORKSPACE_ID=
 FABRIC_NOTEBOOK_ID=
 FABRIC_LAKEHOUSE_ID=        # Lakehouse *artifact* GUID (not the SQL Analytics Endpoint GUID)
+FABRIC_WRITE_MODE=notebook  # notebook (default) | delta_rs (experimental)
 FABRIC_SCHEMA=dbo
 FABRIC_EMPLOYEES_TABLE=employees
 ```
+
+`FABRIC_WRITE_MODE` selects the Fabric write path. **`notebook` is the default and remains the production path** (RunNotebook submit + poll). `delta_rs` routes creates/updates through direct OneLake Delta (`FabricDeltaWriteService`) while SQL Analytics reads stay unchanged. There is no automatic fallback from delta-rs to notebook or SQLite.
+
+`delta_rs` limitations: create claims `employee_create_keys` and inserts `employees` in **two separate** Delta commits (not cross-table atomic); Delta does not enforce `employee_id` uniqueness; do not run notebook and delta_rs writers against the same tables at the same time.
 
 `FABRIC_LAKEHOUSE_ID` is the Lakehouse item GUID used for OneLake paths and optional notebook job context.  
 `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE` target the separate SQL Analytics Endpoint for ODBC reads — do not put that endpoint’s GUID in `FABRIC_LAKEHOUSE_ID`.

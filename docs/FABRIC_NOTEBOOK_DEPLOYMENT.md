@@ -599,6 +599,8 @@ FABRIC_EMPLOYEES_TABLE=employees
 
 `FABRIC_LAKEHOUSE_ID` must be the Lakehouse item GUID (OneLake path root). Do **not** paste the SQL Analytics Endpoint GUID there — that endpoint is configured only via `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`.
 
+Write path feature flag: `FABRIC_WRITE_MODE=notebook` (**default**, production) uses this notebook job flow. `FABRIC_WRITE_MODE=delta_rs` is experimental direct OneLake writing and does **not** submit notebook jobs; keep `notebook` unless intentionally testing delta-rs. Delta-rs creates are not cross-table atomic and must not be mixed with concurrent notebook writers.
+
 Only switch Streamlit to `DATA_BACKEND=fabric` after §7 passes.
 
 ---
