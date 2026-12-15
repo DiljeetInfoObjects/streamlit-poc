@@ -24,6 +24,7 @@ def test_defaults():
     assert s.fabric_schema == "dbo"
     assert s.fabric_employees_table == "employees"
     assert s.fabric_write_mode == FabricWriteMode.NOTEBOOK
+    assert s.directory_cache_ttl_seconds == 60
     assert "api.fabric.microsoft.com" in s.fabric_api_scope
     assert "database.windows.net" in s.fabric_sql_scope
 

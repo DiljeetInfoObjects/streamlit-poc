@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+import time
+from typing import Optional
 
+import pandas as pd
 import streamlit as st
 from pydantic import ValidationError
 
@@ -33,10 +36,12 @@ from services.employee_directory_ui import (
 from services.employee_hub_ui import (
     apply_mid_session_auth_failure,
     auth_mode_caption,
+    bump_directory_cache_generation,
     clear_mutation_notice,
     fabric_backend_requires_app_auth,
     friendly_auth_error,
     friendly_directory_error,
+    increment_directory_load_count,
     invalidate_directory_on_load_failure,
     mark_directory_load_attempted,
     prepare_retry_connection,
@@ -101,6 +106,10 @@ def _init_session() -> None:
         st.session_state.directory_load_error = None
     if "mutation_notice" not in st.session_state:
         st.session_state.mutation_notice = None
+    if "directory_cache_generation" not in st.session_state:
+        st.session_state.directory_cache_generation = 0
+    if "directory_load_count" not in st.session_state:
+        st.session_state.directory_load_count = 0
     if "last_job_id" not in st.session_state:
         st.session_state.last_job_id = None
     if "last_idempotency_key" not in st.session_state:
@@ -150,6 +159,63 @@ def _get_service() -> EmployeeService | None:
     except Exception as exc:  # noqa: BLE001
         st.session_state.service_error = str(exc)
         return None
+
+
+def _invalidate_directory_cache() -> None:
+    """Drop cached directory reads (successful mutations / explicit Refresh)."""
+    _cached_directory_dataframe.clear()
+
+
+@st.cache_data(
+    ttl=settings.directory_cache_ttl_seconds,
+    show_spinner=False,
+)
+def _cached_directory_dataframe(
+    data_backend: str,
+    sql_server: Optional[str],
+    sql_database: Optional[str],
+    schema: str,
+    table: str,
+    search: Optional[str],
+    department: Optional[str],
+    cache_generation: int,
+) -> pd.DataFrame:
+    """TTL-cached directory read. Returns a DataFrame copy (st.cache_data).
+
+    ``cache_generation`` changes after successful create/update so stale
+    entries are not reused. Failed/uncertain mutations must not bump it.
+    """
+    _ = (data_backend, sql_server, sql_database, schema, table, cache_generation)
+    service = _build_service()
+    timed = service.list_employees_dataframe(
+        search=search or None,
+        department=department,
+    )
+    # Explicit copy so callers cannot mutate the cached object in-place.
+    return timed.value.copy(deep=True)
+
+
+def _load_directory_dataframe(
+    *,
+    search: str | None,
+    department: str | None,
+    bypass_cache: bool = False,
+) -> pd.DataFrame:
+    """Load directory via cache unless bypassed (Refresh / post-mutation)."""
+    if bypass_cache:
+        _invalidate_directory_cache()
+        bump_directory_cache_generation(st.session_state)
+
+    return _cached_directory_dataframe(
+        settings.data_backend.value,
+        settings.fabric_sql_server,
+        settings.fabric_sql_database,
+        settings.fabric_schema,
+        settings.fabric_employees_table,
+        search,
+        department,
+        int(st.session_state.directory_cache_generation or 0),
+    )
 
 
 def _requires_auth() -> bool:
@@ -223,21 +289,37 @@ def _refresh_directory(
     search: str | None = None,
     department: str | None = None,
     show_errors: bool = True,
+    bypass_cache: bool = False,
 ) -> bool:
     """Load directory into session state. Returns True on success.
 
     On failure the displayed directory is invalidated (no stale rows).
     AuthError is separated from ordinary read errors.
+    ``service`` is retained for call-site compatibility; reads go through
+    ``_load_directory_dataframe`` (cache_resource-backed EmployeeService).
     """
+    _ = service
+    load_started = time.perf_counter()
     try:
-        timed = service.list_employees_dataframe(
+        df = _load_directory_dataframe(
             search=search or None,
             department=department,
+            bypass_cache=bypass_cache,
         )
-        st.session_state.employees_df = timed.value
-        st.session_state.last_duration = timed.duration_seconds
+        duration = time.perf_counter() - load_started
+        st.session_state.employees_df = df
+        st.session_state.last_duration = duration
         st.session_state.directory_load_error = None
         mark_directory_load_attempted(st.session_state)
+        load_count = increment_directory_load_count(st.session_state)
+        logger.info(
+            "employee_directory.load_duration_ms=%.1f "
+            "session_load_count=%s bypass_cache=%s row_count=%s",
+            duration * 1000.0,
+            load_count,
+            bypass_cache,
+            len(df),
+        )
         return True
     except AuthError as exc:
         apply_mid_session_auth_failure(
@@ -472,7 +554,13 @@ def _execute_pending_update(
             job_id=timed.job_id or st.session_state.last_job_id,
         )
         search, dept = _current_filters()
-        _refresh_directory(service, search=search, department=dept, show_errors=False)
+        _refresh_directory(
+            service,
+            search=search,
+            department=dept,
+            show_errors=False,
+            bypass_cache=True,
+        )
         # Never re-run the update — only directory reload may be retried.
         st.rerun()
     except ConcurrencyConflictError as exc:
@@ -483,7 +571,13 @@ def _execute_pending_update(
             is_conflict=True,
         )
         search, dept = _current_filters()
-        _refresh_directory(service, search=search, department=dept, show_errors=False)
+        _refresh_directory(
+            service,
+            search=search,
+            department=dept,
+            show_errors=False,
+            bypass_cache=True,
+        )
         st.rerun()
     except EmployeeNotFoundError as exc:
         apply_update_failure(st.session_state, error_message=str(exc))
@@ -533,7 +627,12 @@ def _handle_reload_latest(service: EmployeeService, emp_id: int) -> None:
         else:
             apply_reload_latest(st.session_state, record)
         search, dept = _current_filters()
-        _refresh_directory(service, search=search, department=dept)
+        _refresh_directory(
+            service,
+            search=search,
+            department=dept,
+            bypass_cache=True,
+        )
         st.rerun()
     except (RepositoryError, AuthError, ValueError) as exc:
         apply_update_failure(
@@ -592,7 +691,10 @@ def render_employee_directory(service: EmployeeService) -> None:
             dept = None if department == "All" else department
             with st.spinner("Refreshing employees..."):
                 _refresh_directory(
-                    service, search=search or None, department=dept
+                    service,
+                    search=search or None,
+                    department=dept,
+                    bypass_cache=True,
                 )
 
     notice = st.session_state.mutation_notice
@@ -622,7 +724,11 @@ def render_employee_directory(service: EmployeeService) -> None:
             with st.spinner("Loading employees..."):
                 search_f, dept_f = _current_filters()
                 _refresh_directory(
-                    service, search=search_f, department=dept_f, show_errors=False
+                    service,
+                    search=search_f,
+                    department=dept_f,
+                    show_errors=False,
+                    bypass_cache=True,
                 )
             st.rerun()
         return
@@ -732,7 +838,11 @@ def render_create_employee(service: EmployeeService) -> None:
                 )
                 search, dept = _current_filters()
                 _refresh_directory(
-                    service, search=search, department=dept, show_errors=False
+                    service,
+                    search=search,
+                    department=dept,
+                    show_errors=False,
+                    bypass_cache=True,
                 )
             except WriteStateUnknownError as exc:
                 st.warning(f"Still pending verification: {exc}")
@@ -786,8 +896,13 @@ def _submit_create(
         search, dept = _current_filters()
         # Directory reload only — never re-submit the create on failure.
         _refresh_directory(
-            service, search=search, department=dept, show_errors=False
+            service,
+            search=search,
+            department=dept,
+            show_errors=False,
+            bypass_cache=True,
         )
+        st.rerun()
     except WriteStateUnknownError as exc:
         st.session_state.last_job_id = exc.job_id
         st.session_state.last_idempotency_key = exc.idempotency_key

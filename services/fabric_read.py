@@ -8,6 +8,7 @@ the SQL audience (separate from Fabric REST).
 from __future__ import annotations
 
 import struct
+import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -110,7 +111,11 @@ class FabricReadService:
             )
 
     def _connect(self):
-        """Open a pyodbc connection using an Entra access token."""
+        """Open a pyodbc connection using an Entra access token.
+
+        Logs ``fabric_read.token_duration_ms`` and
+        ``fabric_read.connection_duration_ms`` (no secrets).
+        """
         try:
             import pyodbc
         except ImportError as exc:
@@ -123,7 +128,11 @@ class FabricReadService:
         assert self._settings.fabric_sql_server is not None
         assert self._settings.fabric_sql_database is not None
 
+        token_started = time.perf_counter()
         token = self._auth.get_fabric_sql_token()
+        token_ms = (time.perf_counter() - token_started) * 1000.0
+        logger.info("fabric_read.token_duration_ms=%.1f", token_ms)
+
         conn_str = _odbc_connection_string(
             self._settings.fabric_sql_server,
             self._settings.fabric_sql_database,
@@ -134,13 +143,52 @@ class FabricReadService:
             self._settings.fabric_sql_server,
             self._settings.fabric_sql_database,
         )
+        connect_started = time.perf_counter()
         try:
-            return pyodbc.connect(
+            conn = pyodbc.connect(
                 conn_str,
                 attrs_before={SQL_COPT_SS_ACCESS_TOKEN: token_struct},
             )
         except pyodbc.Error as exc:
             raise FabricReadError(f"ODBC connection failed: {exc}") from exc
+        connection_ms = (time.perf_counter() - connect_started) * 1000.0
+        logger.info("fabric_read.connection_duration_ms=%.1f", connection_ms)
+        return conn
+
+    def _execute_query_to_dataframe(
+        self,
+        conn: Any,
+        sql: str,
+        params: Optional[list[Any]],
+    ) -> pd.DataFrame:
+        """Run parameterized SQL; time execute, fetch, and DataFrame build."""
+        cursor = conn.cursor()
+        query_started = time.perf_counter()
+        if params:
+            cursor.execute(sql, params)
+        else:
+            cursor.execute(sql)
+        query_ms = (time.perf_counter() - query_started) * 1000.0
+        logger.info("fabric_read.query_duration_ms=%.1f", query_ms)
+
+        fetch_started = time.perf_counter()
+        columns = [col[0] for col in (cursor.description or [])]
+        rows = cursor.fetchall()
+        fetch_ms = (time.perf_counter() - fetch_started) * 1000.0
+        logger.info(
+            "fabric_read.fetch_duration_ms=%.1f row_count=%s",
+            fetch_ms,
+            len(rows),
+        )
+
+        df_started = time.perf_counter()
+        if not columns:
+            df = pd.DataFrame()
+        else:
+            df = pd.DataFrame.from_records(rows, columns=columns)
+        df_ms = (time.perf_counter() - df_started) * 1000.0
+        logger.info("fabric_read.dataframe_duration_ms=%.1f", df_ms)
+        return df
 
     def list_employees(
         self,
@@ -153,6 +201,7 @@ class FabricReadService:
         Filters are applied with bound parameters — never string interpolation
         into SQL text.
         """
+        total_started = time.perf_counter()
         table = self._settings.employees_qualified_name
         # version is required for OCC; Lakehouse tables must include it (default 1)
         sql = (
@@ -180,13 +229,21 @@ class FabricReadService:
 
         try:
             with self._connect() as conn:
-                df = pd.read_sql(sql, conn, params=params or None)
-        except FabricReadError:
+                df = self._execute_query_to_dataframe(
+                    conn, sql, params if params else None
+                )
+        except (FabricReadError, AuthError):
             raise
         except Exception as exc:  # noqa: BLE001
             logger.error("Employee query failed: %s", type(exc).__name__)
             raise FabricReadError(f"Failed to read employees: {exc}") from exc
 
+        total_ms = (time.perf_counter() - total_started) * 1000.0
+        logger.info(
+            "fabric_read.total_duration_ms=%.1f row_count=%s",
+            total_ms,
+            len(df),
+        )
         logger.info("Fetched %s employee row(s)", len(df))
         return df
 
@@ -195,6 +252,7 @@ class FabricReadService:
         if employee_id <= 0:
             raise ValueError("employee_id must be a positive integer")
 
+        total_started = time.perf_counter()
         table = self._settings.employees_qualified_name
         sql = (
             f"SELECT employee_id, name, department, salary, status, version, "
@@ -202,12 +260,18 @@ class FabricReadService:
         )
         try:
             with self._connect() as conn:
-                df = pd.read_sql(sql, conn, params=[employee_id])
-        except FabricReadError:
+                df = self._execute_query_to_dataframe(conn, sql, [employee_id])
+        except (FabricReadError, AuthError):
             raise
         except Exception as exc:  # noqa: BLE001
             raise FabricReadError(f"Failed to read employee {employee_id}: {exc}") from exc
 
+        total_ms = (time.perf_counter() - total_started) * 1000.0
+        logger.info(
+            "fabric_read.total_duration_ms=%.1f operation=get_employee row_count=%s",
+            total_ms,
+            len(df),
+        )
         if df.empty:
             return None
         return df.iloc[0]

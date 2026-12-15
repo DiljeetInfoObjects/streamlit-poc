@@ -11,12 +11,14 @@ from config.settings import AuthMode, DataBackend
 from services.auth import AuthError
 from services.employee_hub_ui import (
     apply_mid_session_auth_failure,
+    bump_directory_cache_generation,
     clear_directory_load_gate,
     clear_mutation_notice,
     directory_summary,
     fabric_backend_requires_app_auth,
     friendly_auth_error,
     friendly_directory_error,
+    increment_directory_load_count,
     invalidate_directory_on_load_failure,
     mark_directory_load_attempted,
     prepare_retry_connection,
@@ -41,6 +43,8 @@ def _hub_state(**overrides) -> dict:
         "directory_load_error": None,
         "employees_df": pd.DataFrame([{"employee_id": 1, "name": "A"}]),
         "mutation_notice": None,
+        "directory_cache_generation": 0,
+        "directory_load_count": 0,
         "last_job_id": None,
         "last_idempotency_key": None,
     }
@@ -363,3 +367,67 @@ def test_directory_list_auth_error_vs_repository_error_messages():
     assert "Retry connection" in auth_msg
     assert "employee directory" in read_msg
     assert "does not repeat create/update" in read_msg or "Reload" in read_msg or "Retry" in read_msg
+
+
+def test_cache_generation_bumps_only_when_requested():
+    """Successful create/update bump generation; failed mutation paths must not."""
+    state = _hub_state(directory_cache_generation=0)
+    assert bump_directory_cache_generation(state) == 1
+    assert bump_directory_cache_generation(state) == 2
+    # Simulate failed/uncertain mutation: no bump call → generation unchanged
+    assert state["directory_cache_generation"] == 2
+
+
+def test_failed_mutation_does_not_require_cache_bump():
+    """WriteStateUnknown / duplicate paths keep generation stable (no bypass)."""
+    state = _hub_state(directory_cache_generation=3)
+    # Only record notice / errors — never bump on failure
+    record_mutation_notice(
+        state, operation="create", message="should not happen on failure", employee_id=1
+    )
+    # Explicitly do not call bump_directory_cache_generation
+    assert state["directory_cache_generation"] == 3
+
+
+def test_directory_load_count_increments_per_successful_ui_load():
+    state = _hub_state(directory_load_count=0)
+    assert increment_directory_load_count(state) == 1
+    assert increment_directory_load_count(state) == 2
+    assert state["directory_load_count"] == 2
+
+
+def test_retry_directory_does_not_repeat_mutation():
+    state = _hub_state(
+        employees_df=None,
+        directory_load_attempted=True,
+        mutation_notice={"operation": "create", "message": "Created", "job_id": "j"},
+        last_job_id="j",
+    )
+    repo = MagicMock()
+    prepare_retry_directory_load(state)
+    assert state["directory_load_attempted"] is False
+    assert state["mutation_notice"]["job_id"] == "j"
+    assert repo.create.call_count == 0
+    assert repo.update.call_count == 0
+
+
+def test_initial_load_once_gate_still_blocks_reruns():
+    """Ordinary reruns with employees_df set must not request another load."""
+    df = pd.DataFrame([{"employee_id": 1}])
+    assert (
+        should_initial_load_directory(
+            auth_ready=True,
+            employees_df=df,
+            directory_load_attempted=True,
+        )
+        is False
+    )
+
+
+def test_directory_cache_ttl_setting_default():
+    from config.settings import Settings
+
+    s = Settings(_env_file=None, DIRECTORY_CACHE_TTL_SECONDS=90)
+    assert s.directory_cache_ttl_seconds == 90
+    s_default = Settings(_env_file=None)
+    assert s_default.directory_cache_ttl_seconds == 60

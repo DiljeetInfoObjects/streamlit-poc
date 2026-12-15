@@ -8,6 +8,7 @@ needed by ODBC / HTTP clients.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional, Protocol
@@ -130,6 +131,7 @@ class FabricAuthenticator:
         scope = self._scope_for(audience)
         credential = self.get_credential()
         logger.info("Requesting Entra token for audience=%s scope=%s", audience.value, scope)
+        started = time.perf_counter()
         try:
             token = credential.get_token(scope)
         except Exception as exc:  # noqa: BLE001 — surface as AuthError
@@ -145,8 +147,10 @@ class FabricAuthenticator:
         if not token or not token.token:
             raise AuthError(f"Empty token returned for audience={audience.value}")
 
+        duration_ms = (time.perf_counter() - started) * 1000.0
         logger.info(
-            "Token acquired for audience=%s expires_on=%s",
+            "fabric_auth.token_duration_ms=%.1f audience=%s expires_on=%s",
+            duration_ms,
             audience.value,
             token.expires_on,
         )

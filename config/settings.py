@@ -100,6 +100,10 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     streamlit_server_port: int = Field(default=8501, alias="STREAMLIT_SERVER_PORT")
     streamlit_server_address: str = Field(default="0.0.0.0", alias="STREAMLIT_SERVER_ADDRESS")
+    # Employee directory st.cache_data TTL (seconds). Conservative default for demos.
+    directory_cache_ttl_seconds: int = Field(
+        default=60, alias="DIRECTORY_CACHE_TTL_SECONDS", ge=1, le=3600
+    )
 
     @field_validator("auth_mode", "data_backend", mode="before")
     @classmethod

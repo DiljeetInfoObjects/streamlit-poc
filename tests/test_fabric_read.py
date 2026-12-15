@@ -9,8 +9,9 @@ import pandas as pd
 import pytest
 
 from config.settings import Settings, clear_settings_cache
-from services.auth import reset_authenticator
+from services.auth import AuthError, reset_authenticator
 from services.fabric_read import (
+    FabricReadError,
     FabricReadService,
     _build_token_struct,
     _odbc_connection_string,
@@ -61,26 +62,63 @@ def test_list_employees_uses_parameters(monkeypatch):
     auth = MagicMock()
     svc = FabricReadService(settings=s, authenticator=auth)
 
-    fake_df = pd.DataFrame(
-        [{"employee_id": 1, "name": "A", "department": "Engineering"}]
-    )
-
-    captured = {}
-
-    def fake_read_sql(sql, conn, params=None):
-        captured["sql"] = sql
-        captured["params"] = params
-        return fake_df
+    cursor = MagicMock()
+    cursor.description = [
+        ("employee_id",),
+        ("name",),
+        ("department",),
+        ("salary",),
+        ("status",),
+        ("version",),
+        ("created_at",),
+        ("updated_at",),
+    ]
+    cursor.fetchall.return_value = [
+        (1, "Ava", "Engineering", 100, "Active", 1, None, None)
+    ]
 
     conn = MagicMock()
+    conn.cursor.return_value = cursor
     conn.__enter__ = MagicMock(return_value=conn)
     conn.__exit__ = MagicMock(return_value=False)
 
     monkeypatch.setattr(svc, "_connect", MagicMock(return_value=conn))
-    with patch("services.fabric_read.pd.read_sql", side_effect=fake_read_sql):
-        df = svc.list_employees(search="Ava", department="Engineering")
+    df = svc.list_employees(search="Ava", department="Engineering")
 
     assert len(df) == 1
-    assert "LIKE ?" in captured["sql"]
-    assert "department = ?" in captured["sql"]
-    assert captured["params"][2] == "Engineering"
+    assert df.iloc[0]["name"] == "Ava"
+    sql_arg = cursor.execute.call_args[0][0]
+    params_arg = cursor.execute.call_args[0][1]
+    assert "LIKE ?" in sql_arg
+    assert "department = ?" in sql_arg
+    assert params_arg[2] == "Engineering"
+
+
+def test_list_employees_propagates_auth_error(monkeypatch):
+    s = Settings(
+        _env_file=None,
+        AZURE_TENANT_ID="t",
+        FABRIC_SQL_SERVER="srv",
+        FABRIC_SQL_DATABASE="db",
+    )
+    svc = FabricReadService(settings=s, authenticator=MagicMock())
+    monkeypatch.setattr(
+        svc, "_connect", MagicMock(side_effect=AuthError("token failed"))
+    )
+    with pytest.raises(AuthError, match="token failed"):
+        svc.list_employees()
+
+
+def test_list_employees_wraps_unexpected_errors(monkeypatch):
+    s = Settings(
+        _env_file=None,
+        AZURE_TENANT_ID="t",
+        FABRIC_SQL_SERVER="srv",
+        FABRIC_SQL_DATABASE="db",
+    )
+    svc = FabricReadService(settings=s, authenticator=MagicMock())
+    monkeypatch.setattr(
+        svc, "_connect", MagicMock(side_effect=RuntimeError("boom"))
+    )
+    with pytest.raises(FabricReadError, match="Failed to read employees"):
+        svc.list_employees()

@@ -167,6 +167,20 @@ def clear_mutation_notice(state: dict[str, Any]) -> None:
     state["mutation_notice"] = None
 
 
+def bump_directory_cache_generation(state: dict[str, Any]) -> int:
+    """Invalidate Streamlit directory cache after a successful mutation."""
+    next_gen = int(state.get("directory_cache_generation") or 0) + 1
+    state["directory_cache_generation"] = next_gen
+    return next_gen
+
+
+def increment_directory_load_count(state: dict[str, Any]) -> int:
+    """Count directory SQL loads in this Streamlit session (telemetry)."""
+    count = int(state.get("directory_load_count") or 0) + 1
+    state["directory_load_count"] = count
+    return count
+
+
 def directory_summary(df: Optional[pd.DataFrame]) -> DirectorySummary:
     if df is None or len(df) == 0:
         return DirectorySummary(total=0, active=0, departments=0)
