@@ -17,6 +17,7 @@ from services.employee_models import (
 from services.fabric_delta_write import (
     DeltaCommitConflictError,
     DeltaCommitUncertainError,
+    DeltaIntegrityError,
     FabricDeltaWriteError,
 )
 from services.fabric_write import JobStatus, NotebookJobResult, WriteExecutionState
@@ -280,6 +281,28 @@ class TestDeltaRsMode:
         delta.update_employee.assert_called_once()
         delta.get_employee.assert_not_called()
         read.open_connection.assert_not_called()
+
+    def test_integrity_error_is_not_wrapped_as_repository_error(self):
+        delta = MagicMock()
+        delta.update_employee.side_effect = DeltaIntegrityError(
+            operation="update_employee",
+            employee_id=9,
+            affected_rows=2,
+        )
+        repo = FabricEmployeeRepository(
+            _delta_settings(),
+            read_service=MagicMock(),
+            write_service=MagicMock(),
+            delta_write_service=delta,
+            sleep_fn=MagicMock(),
+        )
+        with pytest.raises(DeltaIntegrityError) as excinfo:
+            repo.update(
+                9,
+                EmployeeUpdate(employee_id=9, expected_version=1, name="X"),
+            )
+        assert excinfo.value.affected_rows == 2
+        assert type(excinfo.value) is DeltaIntegrityError
 
     def test_partial_update_forwarded(self):
         read = MagicMock()

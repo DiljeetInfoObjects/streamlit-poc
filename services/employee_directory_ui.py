@@ -106,6 +106,19 @@ def build_update_kwargs(
     }
 
 
+def write_success_message(record: EmployeeRecord, *, verb: str) -> str:
+    """Success text. Names our committed version when a later version is current."""
+    if (
+        record.committed_version is not None
+        and int(record.committed_version) != int(record.version)
+    ):
+        return (
+            f"{verb} employee {record.employee_id} as version {record.committed_version}. "
+            f"Current version is {record.version}."
+        )
+    return f"{verb} employee {record.employee_id} (version {record.version})."
+
+
 def conflict_reload_message(actual_version: Optional[int] = None) -> str:
     base = (
         "This record changed since you started editing "
@@ -289,14 +302,19 @@ def apply_update_success(
     employee_id: int,
     version: int,
     duration_seconds: float,
+    committed_version: Optional[int] = None,
 ) -> MutableMapping[str, Any]:
     """Close editor after success; attach a single row-local success message."""
     clear_editor(state)
+    if committed_version is not None and int(committed_version) != int(version):
+        detail = f"saved v{committed_version}; current v{version}"
+    else:
+        detail = f"v{version}"
     state["row_success"] = {
         "employee_id": int(employee_id),
         "message": (
             f"Updated employee_id={employee_id} "
-            f"v{version} ({duration_seconds:.2f}s)"
+            f"{detail} ({duration_seconds:.2f}s)"
         ),
     }
     return state

@@ -58,6 +58,63 @@ class DeltaCommitUncertainError(FabricDeltaWriteError):
     """Raised when commit success cannot be confirmed; never treat as success."""
 
 
+class DeltaIntegrityError(FabricDeltaWriteError):
+    """A Delta commit succeeded and changed more than one employee row.
+
+    ``employee_id`` must identify one row. This is not a failed write: the
+    commit is already durable. ``affected_rows`` is the merge metric count.
+    """
+
+    def __init__(
+        self,
+        *,
+        operation: str,
+        employee_id: int,
+        affected_rows: int,
+    ) -> None:
+        self.operation = operation
+        self.employee_id = employee_id
+        self.affected_rows = affected_rows
+        super().__init__(
+            f"Delta commit succeeded during {operation} for employee_id={employee_id} "
+            f"but affected_rows={affected_rows}. employee_id must identify one row. "
+            "This is a data integrity violation, not a failed write."
+        )
+
+
+# Merge metrics dict from deltalake 1.7.0 (pinned). Confirmed against the
+# installed _internal binary and a production update of employee 2050.
+DELTA_RS_1_7_0_MERGE_METRIC_KEYS = frozenset(
+    {
+        "execution_time_ms",
+        "num_output_rows",
+        "num_source_rows",
+        "num_target_files_added",
+        "num_target_files_removed",
+        "num_target_files_scanned",
+        "num_target_files_skipped_during_scan",
+        "num_target_rows_copied",
+        "num_target_rows_deleted",
+        "num_target_rows_inserted",
+        "num_target_rows_updated",
+        "rewrite_time_ms",
+        "scan_time_ms",
+    }
+)
+
+# Columns placed in the employees merge payload. committed_version is not one of them.
+EMPLOYEE_MERGE_FIELDS = (
+    "employee_id",
+    "name",
+    "department",
+    "salary",
+    "status",
+    "version",
+    "created_at",
+    "updated_at",
+)
+
+
 class _DeltaTableLike(Protocol):
     def version(self) -> int: ...
 
@@ -126,6 +183,51 @@ def _row_dict_from_table(table: pa.Table) -> Optional[dict[str, Any]]:
     if table is None or table.num_rows == 0:
         return None
     return {col: table.column(col)[0].as_py() for col in table.column_names}
+
+
+def _merge_metric_count(metrics: Mapping[str, Any], key: str, *, operation: str) -> int:
+    """Return one 1.7.0 merge count, or uncertain if the metrics shape is wrong."""
+    if set(metrics) != DELTA_RS_1_7_0_MERGE_METRIC_KEYS:
+        raise DeltaCommitUncertainError(
+            f"Delta merge for {operation} returned metrics keys "
+            f"{sorted(metrics)}; expected deltalake 1.7.0 merge metrics. "
+            "Commit outcome is uncertain."
+        )
+    value = metrics.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise DeltaCommitUncertainError(
+            f"Delta merge for {operation} has non-integer {key}={value!r}. "
+            "Commit outcome is uncertain."
+        )
+    return value
+
+
+def _written_row_matches(written: Mapping[str, Any], record: EmployeeRecord) -> bool:
+    """Every column written by the employees merge must match the read-back row."""
+    if set(written) != set(EMPLOYEE_MERGE_FIELDS):
+        return False
+    actual = {
+        "employee_id": int(record.employee_id),
+        "name": str(record.name),
+        "department": str(record.department),
+        "salary": int(record.salary),
+        "status": str(record.status),
+        "version": int(record.version),
+        "created_at": _as_datetime(record.created_at),
+        "updated_at": _as_datetime(record.updated_at),
+    }
+    for key in EMPLOYEE_MERGE_FIELDS:
+        expected = written[key]
+        got = actual[key]
+        if key in ("created_at", "updated_at"):
+            if _as_datetime(expected) != got:
+                return False
+        elif key in ("employee_id", "salary", "version"):
+            if int(expected) != int(got):
+                return False
+        elif str(expected) != str(got):
+            return False
+    return True
 
 
 def _employee_record_from_row(row: Mapping[str, Any]) -> EmployeeRecord:
@@ -580,13 +682,20 @@ class FabricDeltaWriteService:
                 "created_at": now,
             }
         )
-        self._execute_merge(
+        key_metrics = self._execute_merge(
             keys,
             source=key_source,
             predicate="t.idempotency_key = s.idempotency_key",
             when_not_matched_insert_all=True,
             operation="claim_idempotency_key",
             table_label=CREATE_KEYS_TABLE,
+        )
+        # Shape check only. Zero inserted rows are resolved by the key re-read
+        # below. Idempotent replay of a stored key happens before this merge.
+        _merge_metric_count(
+            key_metrics,
+            "num_target_rows_inserted",
+            operation="claim_idempotency_key",
         )
 
         claimed = self._read_idempotency_key(
@@ -613,18 +722,17 @@ class FabricDeltaWriteService:
             )
             return already
 
-        emp_source = self._employee_source_table(
-            {
-                "employee_id": int(employee.employee_id),
-                "name": employee.name,
-                "department": employee.department,
-                "salary": int(employee.salary),
-                "status": employee.status.value,
-                "version": 1,
-                "created_at": now,
-                "updated_at": now,
-            }
-        )
+        written = {
+            "employee_id": int(employee.employee_id),
+            "name": employee.name,
+            "department": employee.department,
+            "salary": int(employee.salary),
+            "status": employee.status.value,
+            "version": 1,
+            "created_at": now,
+            "updated_at": now,
+        }
+        emp_source = self._employee_source_table(written)
         metrics = self._execute_merge(
             employees,
             source=emp_source,
@@ -633,6 +741,17 @@ class FabricDeltaWriteService:
             operation="insert_employee",
             table_label="employees",
         )
+        inserted = _merge_metric_count(
+            metrics,
+            "num_target_rows_inserted",
+            operation="insert_employee",
+        )
+        if inserted > 1:
+            raise DeltaIntegrityError(
+                operation="insert_employee",
+                employee_id=int(employee.employee_id),
+                affected_rows=inserted,
+            )
 
         landed = self._read_employee_record(
             employees,
@@ -640,22 +759,27 @@ class FabricDeltaWriteService:
             purpose="create_readback",
             phase="readback",
         )
-        if landed is None:
+        if inserted == 0:
+            if landed is not None:
+                raise DuplicateEmployeeError(employee.employee_id)
             raise DeltaCommitUncertainError(
                 f"Employee insert for employee_id={employee.employee_id} "
-                f"did not become visible after merge metrics={metrics!r}; "
-                "outcome uncertain"
+                "inserted no rows and the employee is not visible; outcome uncertain"
             )
-        if landed.version != 1:
-            raise FabricDeltaWriteError(
-                f"Inserted employee_id={employee.employee_id} has unexpected "
-                f"version={landed.version}"
-            )
-        logger.info(
-            "Delta create succeeded employee_id=%s version=1",
-            employee.employee_id,
+        confirmed = self._accept_verified_row(
+            landed,
+            written=written,
+            committed_version=1,
+            operation="insert_employee",
         )
-        return landed
+        logger.info(
+            "Delta create succeeded employee_id=%s version=1 latest_version=%s "
+            "committed_version=%s",
+            employee.employee_id,
+            confirmed.version,
+            confirmed.committed_version,
+        )
+        return confirmed
 
     def _read_idempotency_key(
         self,
@@ -798,18 +922,17 @@ class FabricDeltaWriteService:
         new_updated = _utc_now()
         created_at = current.created_at or new_updated
 
-        source = self._employee_source_table(
-            {
-                "employee_id": int(employee_id),
-                "name": new_name,
-                "department": new_dept,
-                "salary": new_salary,
-                "status": new_status,
-                "version": new_version,
-                "created_at": created_at,
-                "updated_at": new_updated,
-            }
-        )
+        written = {
+            "employee_id": int(employee_id),
+            "name": new_name,
+            "department": new_dept,
+            "salary": new_salary,
+            "status": new_status,
+            "version": new_version,
+            "created_at": created_at,
+            "updated_at": new_updated,
+        }
+        source = self._employee_source_table(written)
 
         # Predicate includes OCC token so a concurrent bump fails the match.
         predicate = (
@@ -823,14 +946,25 @@ class FabricDeltaWriteService:
             operation="update_employee",
             table_label="employees",
         )
+        updated_rows = _merge_metric_count(
+            metrics,
+            "num_target_rows_updated",
+            operation="update_employee",
+        )
         logger.info(
-            "Delta update commit succeeded employee_id=%s expected_version=%s "
-            "new_version=%s outcome=delta_commit_ok metrics_keys=%s",
+            "Delta update merge finished employee_id=%s expected_version=%s "
+            "new_version=%s num_target_rows_updated=%s",
             employee_id,
             employee.expected_version,
             new_version,
-            sorted(metrics.keys()) if metrics else [],
+            updated_rows,
         )
+        if updated_rows > 1:
+            raise DeltaIntegrityError(
+                operation="update_employee",
+                employee_id=int(employee_id),
+                affected_rows=updated_rows,
+            )
 
         after = self._read_employee_record(
             employees,
@@ -838,23 +972,56 @@ class FabricDeltaWriteService:
             purpose="update_readback",
             phase="readback",
         )
-        if after is None:
-            raise DeltaCommitUncertainError(
-                f"Employee {employee_id} missing after OCC merge; outcome uncertain "
-                f"metrics={metrics!r}"
-            )
-        if after.version != new_version:
-            # Merge matched 0 rows (lost race) or another writer advanced further.
+        if updated_rows == 0:
+            if after is None:
+                raise EmployeeNotFoundError(employee_id)
             raise ConcurrencyConflictError(
                 employee_id,
                 expected_version=employee.expected_version,
                 actual_version=after.version,
             )
 
+        confirmed = self._accept_verified_row(
+            after,
+            written=written,
+            committed_version=new_version,
+            operation="update_employee",
+        )
         logger.info(
             "Delta update read-back confirmed employee_id=%s version=%s "
-            "outcome=delta_readback_confirmed",
+            "committed_version=%s outcome=delta_readback_confirmed",
             employee_id,
-            after.version,
+            confirmed.version,
+            confirmed.committed_version,
         )
-        return after
+        return confirmed
+
+    def _accept_verified_row(
+        self,
+        record: Optional[EmployeeRecord],
+        *,
+        written: Mapping[str, Any],
+        committed_version: int,
+        operation: str,
+    ) -> EmployeeRecord:
+        """Accept a one-row merge after read-back.
+
+        A later version means our commit landed and someone else wrote again.
+        The returned row is that latest record, with ``committed_version`` set.
+        """
+        if record is None:
+            raise DeltaCommitUncertainError(
+                f"{operation} read-back found no employee row after a one-row "
+                "merge; outcome uncertain"
+            )
+        if int(record.version) > int(committed_version):
+            return record.model_copy(update={"committed_version": int(committed_version)})
+        if int(record.version) == int(committed_version) and _written_row_matches(
+            written, record
+        ):
+            return record
+        raise DeltaCommitUncertainError(
+            f"{operation} read-back inconsistent: committed_version="
+            f"{committed_version} read_version={record.version} "
+            f"employee_id={record.employee_id}. Outcome uncertain."
+        )

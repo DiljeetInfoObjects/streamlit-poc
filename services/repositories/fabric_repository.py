@@ -270,6 +270,7 @@ class FabricEmployeeRepository:
         from services.fabric_delta_write import (
             DeltaCommitConflictError,
             DeltaCommitUncertainError,
+            DeltaIntegrityError,
             FabricDeltaWriteError,
         )
 
@@ -306,6 +307,8 @@ class FabricEmployeeRepository:
                 expected_version=0,
                 actual_version=None,
             ) from exc
+        except DeltaIntegrityError:
+            raise
         except FabricDeltaWriteError as exc:
             raise RepositoryError(str(exc)) from exc
 
@@ -724,6 +727,7 @@ class FabricEmployeeRepository:
         from services.fabric_delta_write import (
             DeltaCommitConflictError,
             DeltaCommitUncertainError,
+            DeltaIntegrityError,
             FabricDeltaWriteError,
         )
 
@@ -762,6 +766,8 @@ class FabricEmployeeRepository:
                 expected_version=employee.expected_version,
                 actual_version=actual,
             ) from exc
+        except DeltaIntegrityError:
+            raise
         except FabricDeltaWriteError as exc:
             raise RepositoryError(str(exc)) from exc
 

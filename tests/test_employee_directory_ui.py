@@ -33,6 +33,7 @@ from services.employee_directory_ui import (
     prune_confirmed_records,
     remember_confirmed_record,
     sync_directory_with_confirmed,
+    write_success_message,
     queue_inline_update,
     should_execute_pending_update,
     status_index,
@@ -656,3 +657,28 @@ def test_update_overlay_drops_once_sql_reaches_confirmed_version():
     assert state["confirmed_records"] == {}
     assert shown.iloc[0]["name"] == "Edited"
     assert prune_confirmed_records({}, current) == {}
+
+
+def test_success_copy_and_overlay_omit_committed_version():
+    later = _record(employee_id=9, version=5, name="Later").model_copy(
+        update={"committed_version": 2}
+    )
+    assert write_success_message(later, verb="Updated") == (
+        "Updated employee 9 as version 2. Current version is 5."
+    )
+    assert write_success_message(
+        later.model_copy(update={"committed_version": None}), verb="Created"
+    ) == "Created employee 9 (version 5)."
+    state: dict = {}
+    remember_confirmed_record(state, later)
+    stored = state["confirmed_records"][9]
+    assert "committed_version" not in stored
+    assert stored["version"] == 5
+    apply_update_success(
+        state,
+        employee_id=9,
+        version=5,
+        duration_seconds=1.0,
+        committed_version=2,
+    )
+    assert "saved v2; current v5" in state["row_success"]["message"]

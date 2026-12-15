@@ -12,9 +12,11 @@ from config.settings import Settings
 from services.employee_models import EmployeeCreate, EmployeeStatus, EmployeeUpdate
 from services.fabric_delta_write import (
     CREATE_KEYS_TABLE,
+    EMPLOYEE_MERGE_FIELDS,
     STORAGE_SCOPE,
     DeltaCommitConflictError,
     DeltaCommitUncertainError,
+    DeltaIntegrityError,
     FabricDeltaWriteError,
     FabricDeltaWriteService,
     build_storage_options,
@@ -117,6 +119,31 @@ def _empty_keys_arrow() -> pa.Table:
     )
 
 
+def merge_metrics(
+    *,
+    updated: int = 0,
+    inserted: int = 0,
+    deleted: int = 0,
+    copied: int = 0,
+) -> dict[str, int]:
+    """Full deltalake 1.7.0 merge metrics dict."""
+    return {
+        "execution_time_ms": 1,
+        "num_output_rows": updated + inserted,
+        "num_source_rows": 1,
+        "num_target_files_added": 1,
+        "num_target_files_removed": 1 if (updated or deleted) else 0,
+        "num_target_files_scanned": 1,
+        "num_target_files_skipped_during_scan": 0,
+        "num_target_rows_copied": copied,
+        "num_target_rows_deleted": deleted,
+        "num_target_rows_inserted": inserted,
+        "num_target_rows_updated": updated,
+        "rewrite_time_ms": 1,
+        "scan_time_ms": 1,
+    }
+
+
 def _mock_table(arrow: pa.Table, *, version: int = 3) -> MagicMock:
     table = MagicMock()
     table.version.return_value = version
@@ -124,7 +151,7 @@ def _mock_table(arrow: pa.Table, *, version: int = 3) -> MagicMock:
     merger = MagicMock()
     merger.when_matched_update_all.return_value = merger
     merger.when_not_matched_insert_all.return_value = merger
-    merger.execute.return_value = {"num_target_rows_inserted": 1}
+    merger.execute.return_value = merge_metrics(inserted=1)
     table.merge.return_value = merger
     return table
 
@@ -303,7 +330,7 @@ class TestCreate:
                     state["keys"] = _keys_arrow()
                     m = MagicMock()
                     m.when_not_matched_insert_all.return_value = m
-                    m.execute.return_value = {"num_target_rows_inserted": 1}
+                    m.execute.return_value = merge_metrics(inserted=1)
                     merge_calls.append("keys")
                     return m
 
@@ -316,10 +343,10 @@ class TestCreate:
                 table.to_pyarrow_table.side_effect = emp_read
 
                 def after_emp_merge(*a, **k):
-                    state["emp"] = _employee_arrow(version=1)
+                    state["emp"] = k["source"]
                     m = MagicMock()
                     m.when_not_matched_insert_all.return_value = m
-                    m.execute.return_value = {"num_target_rows_inserted": 1}
+                    m.execute.return_value = merge_metrics(inserted=1)
                     merge_calls.append("employees")
                     return m
 
@@ -397,10 +424,10 @@ class TestUpdate:
             table.to_pyarrow_table.side_effect = read
 
             def merge(*a, **k):
-                state["emp"] = _employee_arrow(version=3, name="New")
+                state["emp"] = k["source"]
                 m = MagicMock()
                 m.when_matched_update_all.return_value = m
-                m.execute.return_value = {"num_target_rows_updated": 1}
+                m.execute.return_value = merge_metrics(updated=1)
                 return m
 
             table.merge.side_effect = merge
@@ -469,16 +496,10 @@ class TestUpdate:
 
             def merge(source, predicate, **kwargs):
                 captured_source.append(source)
-                state["emp"] = _employee_arrow(
-                    version=2,
-                    name="KeepName",
-                    department="Sales",
-                    salary=100,
-                    status="Active",
-                )
+                state["emp"] = source
                 m = MagicMock()
                 m.when_matched_update_all.return_value = m
-                m.execute.return_value = {"num_target_rows_updated": 1}
+                m.execute.return_value = merge_metrics(updated=1)
                 return m
 
             table.merge.side_effect = merge
@@ -517,10 +538,10 @@ class TestUpdate:
 
             def merge(source, predicate, **kwargs):
                 predicates.append(predicate)
-                state["emp"] = _employee_arrow(version=5, salary=999)
+                state["emp"] = source
                 m = MagicMock()
                 m.when_matched_update_all.return_value = m
-                m.execute.return_value = {"num_target_rows_updated": 1}
+                m.execute.return_value = merge_metrics(updated=1)
                 return m
 
             table.merge.side_effect = merge
@@ -639,7 +660,7 @@ class TestCommitReliability:
             table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
             merger = MagicMock()
             merger.when_matched_update_all.return_value = merger
-            merger.execute.return_value = {"num_target_rows_updated": 0}
+            merger.execute.return_value = merge_metrics(updated=0)
             table.merge.return_value = merger
             return table
 
@@ -704,7 +725,7 @@ class TestRequestScopedTableReuse:
                     state["keys"] = _keys_arrow()
                     merger = MagicMock()
                     merger.when_not_matched_insert_all.return_value = merger
-                    merger.execute.return_value = {"num_target_rows_inserted": 1}
+                    merger.execute.return_value = merge_metrics(inserted=1)
                     return merger
 
                 table.to_pyarrow_table.side_effect = lambda *a, **k: state["keys"]
@@ -712,10 +733,10 @@ class TestRequestScopedTableReuse:
             else:
 
                 def after_emp_merge(*a, **k):
-                    state["emp"] = _employee_arrow(version=1)
+                    state["emp"] = k["source"]
                     merger = MagicMock()
                     merger.when_not_matched_insert_all.return_value = merger
-                    merger.execute.return_value = {"num_target_rows_inserted": 1}
+                    merger.execute.return_value = merge_metrics(inserted=1)
                     return merger
 
                 table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
@@ -800,10 +821,10 @@ class TestRequestScopedTableReuse:
             table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
 
             def merge(*a, **k):
-                state["emp"] = _employee_arrow(version=3, name="New")
+                state["emp"] = k["source"]
                 merger = MagicMock()
                 merger.when_matched_update_all.return_value = merger
-                merger.execute.return_value = {"num_target_rows_updated": 1}
+                merger.execute.return_value = merge_metrics(updated=1)
                 return merger
 
             table.merge.side_effect = merge
@@ -893,7 +914,7 @@ class TestRequestScopedTableReuse:
                 state["emp"] = _employee_arrow(version=2, name="Mine")
                 merger = MagicMock()
                 merger.when_matched_update_all.return_value = merger
-                merger.execute.return_value = {"num_target_rows_updated": 1}
+                merger.execute.return_value = merge_metrics(updated=1)
                 return merger
 
             table.update_incremental.side_effect = refresh
@@ -901,14 +922,15 @@ class TestRequestScopedTableReuse:
             table.merge.side_effect = merge
             return table
 
-        with pytest.raises(ConcurrencyConflictError) as excinfo:
-            _service(factory).update_employee(
-                42,
-                EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
-            )
-        assert excinfo.value.actual_version == 5
+        record = _service(factory).update_employee(
+            42,
+            EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
+        )
         assert merges["n"] == 1
         assert refreshes["n"] >= 3
+        assert record.version == 5
+        assert record.name == "Other"
+        assert record.committed_version == 2
 
     def test_edit_read_does_not_supply_the_update_snapshot(self):
         state = {"emp": _employee_arrow(version=1, name="Old")}
@@ -921,10 +943,10 @@ class TestRequestScopedTableReuse:
             table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
 
             def merge(*a, **k):
-                state["emp"] = _employee_arrow(version=2, name="New")
+                state["emp"] = k["source"]
                 merger = MagicMock()
                 merger.when_matched_update_all.return_value = merger
-                merger.execute.return_value = {"num_target_rows_updated": 1}
+                merger.execute.return_value = merge_metrics(updated=1)
                 return merger
 
             table.merge.side_effect = merge
@@ -938,5 +960,334 @@ class TestRequestScopedTableReuse:
         )
         assert loaded.version == 1
         assert updated.version == 2
+        assert updated.committed_version is None
         assert len(opened) == 2
         assert opened[0] is not opened[1]
+
+
+class TestMergeOutcome:
+    def _table(self, state):
+        def factory(uri, options):
+            table = MagicMock()
+            table.version.return_value = 1
+            table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
+
+            def merge(*a, **k):
+                state["merges"] += 1
+                if state.get("on_merge"):
+                    state["on_merge"](k["source"])
+                merger = MagicMock()
+                merger.when_matched_update_all.return_value = merger
+                merger.when_not_matched_insert_all.return_value = merger
+                merger.execute.return_value = state["metrics"]
+                return merger
+
+            table.merge.side_effect = merge
+            return table
+
+        return factory
+
+    def test_other_writer_version_2_with_zero_rows_is_conflict(self):
+        state = {
+            "emp": _employee_arrow(version=1, name="Old"),
+            "merges": 0,
+            "metrics": merge_metrics(updated=0),
+            "on_merge": lambda source: None,
+        }
+
+        def refresh_then_other(source):
+            state["emp"] = _employee_arrow(version=2, name="Other", salary=50)
+
+        state["on_merge"] = refresh_then_other
+        # The other writer's row is what read-back sees; our merge updated nothing.
+        state["emp"] = _employee_arrow(version=1, name="Old")
+
+        def factory(uri, options):
+            table = self._table(state)(uri, options)
+
+            def read(*a, **k):
+                return state["emp"]
+
+            table.to_pyarrow_table.side_effect = read
+            original_merge = table.merge.side_effect
+
+            def merge(*a, **k):
+                # OCC reads still see version 1. The competing commit is visible
+                # only after our merge reports zero updated rows.
+                result = original_merge(*a, **k)
+                state["emp"] = _employee_arrow(version=2, name="Other", salary=50)
+                return result
+
+            table.merge.side_effect = merge
+            return table
+
+        with pytest.raises(ConcurrencyConflictError) as excinfo:
+            _service(factory).update_employee(
+                42,
+                EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
+            )
+        assert excinfo.value.actual_version == 2
+        assert state["merges"] == 1
+
+    def test_one_row_readback_matching_fields_is_normal_success(self):
+        state = {
+            "emp": _employee_arrow(version=1, name="Old"),
+            "merges": 0,
+            "metrics": merge_metrics(updated=1),
+        }
+
+        def factory(uri, options):
+            table = self._table(state)(uri, options)
+            original = table.merge.side_effect
+
+            def merge(*a, **k):
+                result = original(*a, **k)
+                state["emp"] = k["source"]
+                return result
+
+            table.merge.side_effect = merge
+            return table
+
+        record = _service(factory).update_employee(
+            42,
+            EmployeeUpdate(employee_id=42, expected_version=1, name="Mine", salary=80),
+        )
+        assert record.version == 2
+        assert record.name == "Mine"
+        assert record.salary == 80
+        assert record.committed_version is None
+        assert "committed_version" not in record.model_dump()
+
+    def test_superseded_readback_returns_latest_and_committed_version(self):
+        state = {
+            "emp": _employee_arrow(version=1, name="Old"),
+            "merges": 0,
+            "metrics": merge_metrics(updated=1),
+        }
+
+        def factory(uri, options):
+            table = self._table(state)(uri, options)
+            original = table.merge.side_effect
+
+            def merge(*a, **k):
+                result = original(*a, **k)
+                state["emp"] = _employee_arrow(version=5, name="Later", salary=9)
+                return result
+
+            table.merge.side_effect = merge
+            return table
+
+        record = _service(factory).update_employee(
+            42,
+            EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
+        )
+        assert record.committed_version == 2
+        assert record.version == 5
+        assert record.name == "Later"
+        assert record.salary == 9
+        assert "committed_version" not in record.model_dump()
+
+    def test_zero_rows_with_expected_next_version_is_not_success(self):
+        state = {
+            "emp": _employee_arrow(version=2, name="Other", salary=7),
+            "merges": 0,
+            "metrics": merge_metrics(updated=0),
+        }
+        # Pre-merge reads must still see version 1 so OCC allows the merge.
+        reads = {"n": 0}
+
+        def factory(uri, options):
+            table = self._table(state)(uri, options)
+
+            def read(*a, **k):
+                reads["n"] += 1
+                if reads["n"] <= 2:
+                    return _employee_arrow(version=1, name="Old")
+                return state["emp"]
+
+            table.to_pyarrow_table.side_effect = read
+            return table
+
+        with pytest.raises(ConcurrencyConflictError) as excinfo:
+            _service(factory).update_employee(
+                42,
+                EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
+            )
+        assert excinfo.value.actual_version == 2
+
+    def test_zero_row_update_without_employee_is_not_found(self):
+        state = {
+            "emp": _employee_arrow(version=1),
+            "merges": 0,
+            "metrics": merge_metrics(updated=0),
+        }
+        reads = {"n": 0}
+
+        def factory(uri, options):
+            table = self._table(state)(uri, options)
+
+            def read(*a, **k):
+                reads["n"] += 1
+                if reads["n"] <= 2:
+                    return _employee_arrow(version=1)
+                return _empty_employee_arrow()
+
+            table.to_pyarrow_table.side_effect = read
+            return table
+
+        with pytest.raises(EmployeeNotFoundError):
+            _service(factory).update_employee(
+                42,
+                EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
+            )
+
+    def test_multiple_rows_updated_is_integrity_error(self):
+        state = {
+            "emp": _employee_arrow(version=1),
+            "merges": 0,
+            "metrics": merge_metrics(updated=2),
+        }
+        with pytest.raises(DeltaIntegrityError) as excinfo:
+            _service(self._table(state)).update_employee(
+                42,
+                EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
+            )
+        assert excinfo.value.affected_rows == 2
+        assert "commit succeeded" in str(excinfo.value)
+        assert "not a failed write" in str(excinfo.value)
+
+    def test_matching_version_with_unexpected_fields_is_uncertain(self):
+        state = {
+            "emp": _employee_arrow(version=1, name="Old"),
+            "merges": 0,
+            "metrics": merge_metrics(updated=1),
+        }
+
+        def factory(uri, options):
+            table = self._table(state)(uri, options)
+            original = table.merge.side_effect
+
+            def merge(*a, **k):
+                result = original(*a, **k)
+                state["emp"] = _employee_arrow(version=2, name="NotOurs", salary=1)
+                return result
+
+            table.merge.side_effect = merge
+            return table
+
+        with pytest.raises(DeltaCommitUncertainError):
+            _service(factory).update_employee(
+                42,
+                EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
+            )
+
+    def test_create_zero_inserts_is_not_success_when_version_1_exists(self):
+        calls = {"insert_metrics": merge_metrics(inserted=0)}
+
+        def factory(uri, options):
+            table = MagicMock()
+            table.version.return_value = 1
+            if _leaf(uri) == CREATE_KEYS_TABLE:
+                table.to_pyarrow_table.return_value = _empty_keys_arrow()
+
+                def key_merge(*a, **k):
+                    merger = MagicMock()
+                    merger.when_not_matched_insert_all.return_value = merger
+                    merger.execute.return_value = merge_metrics(inserted=1)
+                    table.to_pyarrow_table.return_value = _keys_arrow(
+                        idempotency_key="new-key", employee_id=42
+                    )
+                    return merger
+
+                table.merge.side_effect = key_merge
+            else:
+                table.to_pyarrow_table.return_value = _empty_employee_arrow()
+
+                def emp_merge(*a, **k):
+                    merger = MagicMock()
+                    merger.when_not_matched_insert_all.return_value = merger
+                    merger.execute.return_value = calls["insert_metrics"]
+                    table.to_pyarrow_table.return_value = _employee_arrow(
+                        version=1, name="SomeoneElse"
+                    )
+                    return merger
+
+                table.merge.side_effect = emp_merge
+            return table
+
+        with pytest.raises(DuplicateEmployeeError):
+            _service(factory).create_employee(
+                _create_payload(), idempotency_key="new-key"
+            )
+
+    def test_create_one_insert_then_later_version_sets_committed_version(self):
+        def factory(uri, options):
+            table = MagicMock()
+            table.version.return_value = 1
+            if _leaf(uri) == CREATE_KEYS_TABLE:
+                table.to_pyarrow_table.return_value = _empty_keys_arrow()
+
+                def key_merge(*a, **k):
+                    merger = MagicMock()
+                    merger.when_not_matched_insert_all.return_value = merger
+                    merger.execute.return_value = merge_metrics(inserted=1)
+                    table.to_pyarrow_table.return_value = _keys_arrow(
+                        idempotency_key="new-key", employee_id=42
+                    )
+                    return merger
+
+                table.merge.side_effect = key_merge
+            else:
+                seen = {"n": 0}
+
+                def read(*a, **k):
+                    seen["n"] += 1
+                    if seen["n"] < 3:
+                        return _empty_employee_arrow()
+                    return _employee_arrow(version=4, name="EditedAfterCreate")
+
+                table.to_pyarrow_table.side_effect = read
+
+                def emp_merge(*a, **k):
+                    merger = MagicMock()
+                    merger.when_not_matched_insert_all.return_value = merger
+                    merger.execute.return_value = merge_metrics(inserted=1)
+                    return merger
+
+                table.merge.side_effect = emp_merge
+            return table
+
+        record = _service(factory).create_employee(
+            _create_payload(), idempotency_key="new-key"
+        )
+        assert record.committed_version == 1
+        assert record.version == 4
+        assert record.name == "EditedAfterCreate"
+
+    def test_merge_payload_omits_committed_version(self):
+        captured: list[pa.Table] = []
+        state = {"emp": _employee_arrow(version=1, name="Old")}
+
+        def factory(uri, options):
+            table = MagicMock()
+            table.version.return_value = 1
+            table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
+
+            def merge(source, predicate, **kwargs):
+                captured.append(source)
+                state["emp"] = source
+                merger = MagicMock()
+                merger.when_matched_update_all.return_value = merger
+                merger.execute.return_value = merge_metrics(updated=1)
+                return merger
+
+            table.merge.side_effect = merge
+            return table
+
+        _service(factory).update_employee(
+            42,
+            EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
+        )
+        assert captured
+        assert list(captured[0].column_names) == list(EMPLOYEE_MERGE_FIELDS)
+        assert "committed_version" not in captured[0].column_names

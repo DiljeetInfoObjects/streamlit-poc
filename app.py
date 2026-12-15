@@ -38,6 +38,7 @@ from services.employee_directory_ui import (
     open_inline_editor,
     remember_confirmed_record,
     sync_directory_with_confirmed,
+    write_success_message,
     queue_inline_update,
     should_execute_pending_update,
 )
@@ -62,6 +63,7 @@ from services.employee_hub_ui import (
     sql_warmup_process_gate,
 )
 from services.employee_models import ALLOWED_DEPARTMENTS, EmployeeStatus
+from services.fabric_delta_write import DeltaIntegrityError
 from services.employee_service import EmployeeService
 from services.logging_config import configure_logging
 from services.repositories import (
@@ -599,15 +601,13 @@ def _execute_pending_update(
             employee_id=timed.value.employee_id,
             version=timed.value.version,
             duration_seconds=timed.duration_seconds,
+            committed_version=timed.value.committed_version,
         )
         remember_confirmed_record(st.session_state, timed.value)
         record_mutation_notice(
             st.session_state,
             operation="update",
-            message=(
-                f"Updated employee {timed.value.employee_id} "
-                f"(version {timed.value.version})."
-            ),
+            message=write_success_message(timed.value, verb="Updated"),
             employee_id=timed.value.employee_id,
             version=timed.value.version,
             job_id=timed.job_id or st.session_state.last_job_id,
@@ -639,6 +639,9 @@ def _execute_pending_update(
         )
         st.rerun()
     except EmployeeNotFoundError as exc:
+        apply_update_failure(st.session_state, error_message=str(exc))
+        st.rerun()
+    except DeltaIntegrityError as exc:
         apply_update_failure(st.session_state, error_message=str(exc))
         st.rerun()
     except WriteStateUnknownError as exc:
@@ -955,10 +958,7 @@ def _submit_create(
         record_mutation_notice(
             st.session_state,
             operation="create",
-            message=(
-                f"Created employee {timed.value.employee_id} "
-                f"(version {timed.value.version})."
-            ),
+            message=write_success_message(timed.value, verb="Created"),
             employee_id=timed.value.employee_id,
             version=timed.value.version,
             job_id=timed.job_id,
@@ -983,6 +983,8 @@ def _submit_create(
             "use Check pending create."
         )
     except DuplicateEmployeeError as exc:
+        st.error(str(exc))
+    except DeltaIntegrityError as exc:
         st.error(str(exc))
     except AuthError as exc:
         apply_mid_session_auth_failure(

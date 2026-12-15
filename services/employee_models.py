@@ -32,6 +32,10 @@ class EmployeeRecord(BaseModel):
     version: int = 1
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+    # Our committed row version when a later writer has already moved the row.
+    # Transient. Excluded from serialization so it is never written to Delta,
+    # SQLite, or SQL.
+    committed_version: Optional[int] = Field(default=None, exclude=True)
 
     model_config = {"extra": "ignore"}
 
