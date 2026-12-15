@@ -87,7 +87,10 @@ _PAGE_CSS = """
     .block-container { padding-top: 1.5rem; padding-bottom: 2rem; max-width: 1200px; }
     h1 { letter-spacing: -0.02em; margin-bottom: 0.15rem !important; }
     .hub-subtitle { color: #5c6570; font-size: 1.05rem; margin-bottom: 1.25rem; }
-    #customer-filter-row { display: none; }
+    #customer-filter-row, #customer-editor-locked, #customer-editor-open { display: none; }
+    body:has(#customer-editor-locked) [data-testid="stDataFrame"] {
+        pointer-events: none;
+    }
     div[data-testid="stElementContainer"]:has(#customer-filter-row)
         + div [data-testid="stColumn"]:nth-child(3) button {
         height: 2.5rem;
@@ -235,15 +238,13 @@ def _render_editor(frame: pd.DataFrame, *, lock_called: bool = False) -> None:
     generation = int(st.session_state.customer_editor_generation or 0)
     key = f"customer_editor_{generation}"
     st.session_state.customer_editor_key = key
-    if lock_called:
-        st.markdown(
-            """
-            <style>
-            [data-testid="stDataFrame"] { pointer-events: none; }
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
+    # Same element every run. A style block that appears only while saving
+    # shifts the grid, so Streamlit throws it away and the page goes blank.
+    marker = "customer-editor-locked" if lock_called else "customer-editor-open"
+    st.markdown(
+        f'<span id="{marker}"></span>',
+        unsafe_allow_html=True,
+    )
     st.data_editor(
         frame,
         hide_index=True,
@@ -475,7 +476,8 @@ def _render_locked(service: CustomerService) -> None:
         st.button("Next", disabled=True, use_container_width=True)
     if st.session_state.customer_update_phase == "paint":
         mark_update_painted(st.session_state)
-        st.rerun()
+    # The Updating… grid is already sent. Write in this same run so a second
+    # rerun does not clear the page before the save finishes.
     _execute_pending(service)
 
 
