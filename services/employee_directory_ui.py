@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping, MutableMapping, Optional
 
+import pandas as pd
+
 from services.employee_models import EmployeeRecord, EmployeeStatus
 
 
@@ -372,3 +374,116 @@ def should_execute_pending_update(
         return False
     pending = get_pending_update(state)
     return bool(pending) and int(pending["employee_id"]) == int(employee_id)
+
+
+# ---------------------------------------------------------------------------
+# Confirmed Delta rows shown until the SQL directory catches up
+# ---------------------------------------------------------------------------
+
+_OVERLAY_FIELDS = (
+    "employee_id",
+    "name",
+    "department",
+    "salary",
+    "status",
+    "version",
+    "created_at",
+    "updated_at",
+)
+
+
+def confirmed_record_payload(record: EmployeeRecord) -> dict[str, Any]:
+    """Session-storable snapshot of a Delta-verified employee."""
+    return {
+        "employee_id": int(record.employee_id),
+        "name": record.name,
+        "department": record.department,
+        "salary": int(record.salary),
+        "status": str(record.status),
+        "version": int(record.version),
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+    }
+
+
+def remember_confirmed_record(
+    state: MutableMapping[str, Any],
+    record: EmployeeRecord,
+) -> None:
+    """Keep a verified Delta row until SQL shows that version or newer."""
+    confirmed = dict(state.get("confirmed_records") or {})
+    confirmed[int(record.employee_id)] = confirmed_record_payload(record)
+    state["confirmed_records"] = confirmed
+
+
+def prune_confirmed_records(
+    confirmed: Mapping[int, Mapping[str, Any]],
+    sql_df: Optional[pd.DataFrame],
+) -> dict[int, dict[str, Any]]:
+    """Drop overlays SQL has already reflected."""
+    if not confirmed:
+        return {}
+    sql_versions: dict[int, int] = {}
+    if (
+        sql_df is not None
+        and not sql_df.empty
+        and "employee_id" in sql_df.columns
+        and "version" in sql_df.columns
+    ):
+        for _, row in sql_df.iterrows():
+            sql_versions[int(row["employee_id"])] = int(row["version"])
+    kept: dict[int, dict[str, Any]] = {}
+    for emp_id, rec in confirmed.items():
+        sql_version = sql_versions.get(int(emp_id))
+        if sql_version is not None and sql_version >= int(rec["version"]):
+            continue
+        kept[int(emp_id)] = dict(rec)
+    return kept
+
+
+def apply_confirmed_overlay(
+    sql_df: pd.DataFrame,
+    confirmed: Mapping[int, Mapping[str, Any]],
+) -> pd.DataFrame:
+    """Show confirmed Delta fields over a staler SQL directory frame.
+
+    A SQL row at the confirmed version or newer is left unchanged.
+    A missing SQL row is appended so a new create stays visible.
+    """
+    if not confirmed:
+        return sql_df
+    out = sql_df.copy(deep=True)
+    extras: list[Mapping[str, Any]] = []
+    has_ids = not out.empty and "employee_id" in out.columns
+    for emp_id, rec in confirmed.items():
+        emp_id = int(emp_id)
+        version = int(rec["version"])
+        if not has_ids:
+            extras.append(rec)
+            continue
+        mask = out["employee_id"].astype(int) == emp_id
+        if not bool(mask.any()):
+            extras.append(rec)
+            continue
+        sql_version = int(out.loc[mask, "version"].iloc[0])
+        if sql_version >= version:
+            continue
+        for field in _OVERLAY_FIELDS:
+            if field in out.columns and field in rec:
+                out.loc[mask, field] = rec[field]
+    if extras:
+        extra_df = pd.DataFrame(list(extras))
+        out = pd.concat([out, extra_df], ignore_index=True)
+        if "employee_id" in out.columns:
+            out = out.sort_values("employee_id").reset_index(drop=True)
+    return out
+
+
+def sync_directory_with_confirmed(
+    state: MutableMapping[str, Any],
+    sql_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Prune caught-up overlays and return the frame to display."""
+    pruned = prune_confirmed_records(state.get("confirmed_records") or {}, sql_df)
+    state["confirmed_records"] = pruned
+    return apply_confirmed_overlay(sql_df, pruned)

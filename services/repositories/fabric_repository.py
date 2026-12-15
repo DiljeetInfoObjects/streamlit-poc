@@ -10,6 +10,8 @@ Never silently retries a delta-rs write through the notebook writer.
 OCC uses integer ``version``. Create uses idempotency keys.
 Notebook poll timeouts are UNKNOWN — reconcile by job_id; do not resubmit creates.
 Delta-rs uncertain commits use a ``delta_rs:…`` correlation id (not a notebook job).
+A confirmed delta-rs commit and read-back is success. SQL analytics is the
+directory read model and does not gate that success.
 """
 
 from __future__ import annotations
@@ -22,7 +24,12 @@ import pandas as pd
 
 from config.settings import FabricWriteMode, Settings
 from services.employee_models import EmployeeCreate, EmployeeRecord, EmployeeUpdate
-from services.fabric_read import ConnectionStatus, FabricReadError, FabricReadService
+from services.fabric_read import (
+    ConnectionStatus,
+    FabricReadError,
+    FabricReadService,
+    close_odbc_connection,
+)
 from services.fabric_write import (
     FabricWriteError,
     FabricWriteService,
@@ -43,6 +50,8 @@ from services.repositories.base import (
 logger = get_logger(__name__)
 
 # Sleeps between SQL analytics visibility checks after a successful write.
+# Keep a long enough window for Fabric SQL analytics lag after Delta commits
+# (POC logs showed ~12s still returning row_count=0 / stale version).
 _SQL_VISIBILITY_BACKOFF_SECONDS = (2, 4, 8, 12)
 
 _DELTA_CORR_PREFIX = "delta_rs:"
@@ -176,6 +185,55 @@ class FabricEmployeeRepository:
             return None
         return _series_to_record(row)
 
+    def get_authoritative_employee(self, employee_id: int) -> Optional[EmployeeRecord]:
+        """Latest record for editing.
+
+        delta_rs reads OneLake directly. Notebook mode has no Delta reader here
+        and uses the SQL row.
+        """
+        if employee_id <= 0:
+            raise ValueError("employee_id must be a positive integer")
+        if self._write_mode == FabricWriteMode.DELTA_RS and self._delta_write is not None:
+            from services.fabric_delta_write import FabricDeltaWriteError
+
+            try:
+                return self._delta_write.get_employee(employee_id)
+            except FabricDeltaWriteError as exc:
+                raise RepositoryError(str(exc)) from exc
+        return self.get_by_id(employee_id)
+
+    def _get_by_id_on_connection(
+        self, employee_id: int, connection: Any
+    ) -> Optional[EmployeeRecord]:
+        """Read one employee on a caller-owned connection. Caller closes it."""
+        if employee_id <= 0:
+            raise ValueError("employee_id must be a positive integer")
+        try:
+            row = self._read.get_employee(employee_id, connection=connection)
+        except FabricReadError as exc:
+            raise RepositoryError(str(exc)) from exc
+        if row is None:
+            return None
+        return _series_to_record(row)
+
+    def _read_visibility_once(self, employee_id: int) -> Optional[EmployeeRecord]:
+        """One SQL visibility poll on a new connection, closed before return.
+
+        Callers sleep only after this returns, so the next attempt cannot
+        reuse this transaction. ``close_odbc_connection`` runs before the
+        ``open_connection`` block ends. pyodbc's connection context manager
+        commits or rolls back and does not close.
+        """
+        with self._read.open_connection() as conn:
+            try:
+                return self._get_by_id_on_connection(employee_id, conn)
+            finally:
+                close_odbc_connection(conn)
+
+    def warmup_sql_read(self) -> float:
+        """Optional process warm-up: lightweight SQL round-trip (seconds)."""
+        return float(self._read.warmup_connection())
+
     def create(
         self,
         employee: EmployeeCreate,
@@ -220,7 +278,7 @@ class FabricEmployeeRepository:
             "create", employee.employee_id, key=idempotency_key
         )
         try:
-            self._delta_write.create_employee(
+            confirmed = self._delta_write.create_employee(
                 employee, idempotency_key=idempotency_key
             )
         except (
@@ -253,15 +311,13 @@ class FabricEmployeeRepository:
 
         self.last_job_id = corr
         logger.info(
-            "Fabric delta_rs create confirmed correlation_id=%s employee_id=%s",
+            "Fabric delta_rs create confirmed correlation_id=%s employee_id=%s "
+            "version=%s outcome=delta_verified",
             corr,
             employee.employee_id,
+            confirmed.version,
         )
-        return self._wait_for_create_visibility(
-            employee.employee_id,
-            job_id=corr,
-            idempotency_key=idempotency_key,
-        )
+        return confirmed
 
     def reconcile_create(
         self,
@@ -379,11 +435,14 @@ class FabricEmployeeRepository:
 
                     delta_row = self._safe_delta_get_employee(employee_id)
                     if delta_row is not None:
-                        return self._wait_for_create_visibility(
+                        logger.info(
+                            "Delta-rs reconcile: employee_id=%s confirmed in "
+                            "OneLake version=%s correlation_id=%s",
                             employee_id,
-                            job_id=correlation_id,
-                            idempotency_key=key,
+                            delta_row.version,
+                            correlation_id,
                         )
+                        return delta_row
 
                     raise WriteStateUnknownError(
                         f"Unresolved delta-rs create: idempotency key is present "
@@ -414,11 +473,14 @@ class FabricEmployeeRepository:
         if self._delta_write is not None:
             delta_row = self._safe_delta_get_employee(employee_id)
             if delta_row is not None:
-                return self._wait_for_create_visibility(
+                logger.info(
+                    "Delta-rs reconcile: employee_id=%s confirmed in OneLake "
+                    "version=%s correlation_id=%s",
                     employee_id,
-                    job_id=correlation_id,
-                    idempotency_key=key,
+                    delta_row.version,
+                    correlation_id,
                 )
+                return delta_row
 
         raise WriteStateUnknownError(
             f"Unresolved delta-rs create: cannot determine outcome for "
@@ -442,6 +504,77 @@ class FabricEmployeeRepository:
                 type(exc).__name__,
             )
             return None
+
+    def _diagnose_sql_visibility_timeout(
+        self,
+        *,
+        operation: str,
+        employee_id: int,
+        expected_version: int,
+        job_id: str,
+        last_sql_record: Optional[EmployeeRecord],
+    ) -> None:
+        """Read-only post-timeout comparison (last poll + fresh SQL + Delta).
+
+        Never writes. Failures here are logged only. A fresh row does not
+        turn the timeout into success — the caller still raises pending.
+        """
+        started = time.perf_counter()
+        last_exists = last_sql_record is not None
+        last_version: Optional[int] = (
+            last_sql_record.version if last_sql_record is not None else None
+        )
+
+        delta_exists: Optional[bool] = None
+        delta_version: Optional[int] = None
+        if self._delta_write is not None:
+            delta_row = self._safe_delta_get_employee(employee_id)
+            delta_exists = delta_row is not None
+            delta_version = delta_row.version if delta_row is not None else None
+        else:
+            delta_exists = None
+            delta_version = None
+
+        fresh_exists: Optional[bool] = None
+        fresh_version: Optional[int] = None
+        try:
+            # Same fresh-connection lifecycle as directory reads (get_by_id).
+            fresh = self.get_by_id(employee_id)
+            if fresh is None:
+                fresh_exists = False
+                fresh_version = None
+            else:
+                fresh_exists = True
+                fresh_version = fresh.version
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "visibility_diag fresh_sql_read_failed operation=%s "
+                "employee_id=%s error_type=%s",
+                operation,
+                employee_id,
+                type(exc).__name__,
+            )
+
+        elapsed = time.perf_counter() - started
+        logger.info(
+            "visibility_diag operation=%s employee_id=%s job_id=%s "
+            "expected_version=%s "
+            "delta_exists=%s delta_version=%s "
+            "last_sql_exists=%s last_sql_version=%s "
+            "fresh_sql_exists=%s fresh_sql_version=%s connection=fresh "
+            "elapsed_s=%.2f outcome=diagnostic_only",
+            operation,
+            employee_id,
+            job_id,
+            expected_version,
+            delta_exists,
+            delta_version,
+            last_exists,
+            last_version,
+            fresh_exists,
+            fresh_version,
+            elapsed,
+        )
 
     def _raise_for_failed_write(
         self,
@@ -543,12 +676,12 @@ class FabricEmployeeRepository:
         if not employee.has_updates():
             raise ValueError("At least one field to update is required")
 
+        if self._write_mode == FabricWriteMode.DELTA_RS:
+            return self._update_via_delta(employee_id, employee)
+
         existing = self.get_by_id(employee_id)
         if existing is None:
             raise EmployeeNotFoundError(employee_id)
-
-        if self._write_mode == FabricWriteMode.DELTA_RS:
-            return self._update_via_delta(employee_id, employee)
 
         assert self._write is not None
         try:
@@ -596,8 +729,22 @@ class FabricEmployeeRepository:
 
         assert self._delta_write is not None
         corr = _delta_correlation_id("update", employee_id)
+        # Form base version must still match Delta. The writer checks again
+        # at commit time so a race after this read remains an OCC conflict.
         try:
-            self._delta_write.update_employee(employee_id, employee)
+            current = self._delta_write.get_employee(employee_id)
+        except FabricDeltaWriteError as exc:
+            raise RepositoryError(str(exc)) from exc
+        if current is None:
+            raise EmployeeNotFoundError(employee_id)
+        if int(current.version) != int(employee.expected_version):
+            raise ConcurrencyConflictError(
+                employee_id,
+                expected_version=employee.expected_version,
+                actual_version=int(current.version),
+            )
+        try:
+            confirmed = self._delta_write.update_employee(employee_id, employee)
         except (
             DuplicateEmployeeError,
             ConcurrencyConflictError,
@@ -617,9 +764,9 @@ class FabricEmployeeRepository:
             # Definite concurrent commit loss — map to OCC conflict, not UNKNOWN.
             self.last_job_id = corr
             actual = None
-            refreshed = self.get_by_id(employee_id)
+            refreshed = self._safe_delta_get_employee(employee_id)
             if refreshed is not None:
-                actual = refreshed.version
+                actual = int(refreshed.version)
             raise ConcurrencyConflictError(
                 employee_id,
                 expected_version=employee.expected_version,
@@ -630,15 +777,13 @@ class FabricEmployeeRepository:
 
         self.last_job_id = corr
         logger.info(
-            "Fabric delta_rs update confirmed correlation_id=%s employee_id=%s",
+            "Delta-rs update commit+read-back confirmed correlation_id=%s "
+            "employee_id=%s version=%s outcome=delta_verified",
             corr,
             employee_id,
+            confirmed.version,
         )
-        return self._wait_for_update_visibility(
-            employee_id,
-            employee,
-            job_id=corr,
-        )
+        return confirmed
 
     def _wait_for_create_visibility(
         self,
@@ -647,22 +792,58 @@ class FabricEmployeeRepository:
         job_id: str,
         idempotency_key: Optional[str],
     ) -> EmployeeRecord:
-        """Poll SQL analytics until the created employee_id is visible."""
-        record = self.get_by_id(employee_id)
-        if record is not None:
-            return record
+        """Poll SQL analytics until the created employee_id is visible.
 
-        for delay in _SQL_VISIBILITY_BACKOFF_SECONDS:
+        Each attempt uses a new ODBC connection, closed before any retry sleep.
+        """
+        started = time.perf_counter()
+        attempt = 0
+        last_record: Optional[EmployeeRecord] = None
+        while True:
+            attempt += 1
+            record = self._read_visibility_once(employee_id)
+            last_record = record
+            elapsed = time.perf_counter() - started
+            if record is not None:
+                logger.info(
+                    "SQL create visibility confirmed employee_id=%s job_id=%s "
+                    "attempt=%s elapsed_s=%.2f outcome=sql_visibility_confirmed",
+                    employee_id,
+                    job_id,
+                    attempt,
+                    elapsed,
+                )
+                return record
+            if attempt > len(_SQL_VISIBILITY_BACKOFF_SECONDS):
+                break
+            delay = _SQL_VISIBILITY_BACKOFF_SECONDS[attempt - 1]
             logger.info(
-                "SQL create visibility lag employee_id=%s job_id=%s; retry in %ss",
+                "SQL create visibility lag employee_id=%s job_id=%s "
+                "attempt=%s elapsed_s=%.2f; retry in %ss",
                 employee_id,
                 job_id,
+                attempt,
+                elapsed,
                 delay,
             )
             self._sleep(delay)
-            record = self.get_by_id(employee_id)
-            if record is not None:
-                return record
+
+        elapsed = time.perf_counter() - started
+        logger.info(
+            "SQL create visibility timeout employee_id=%s job_id=%s "
+            "attempts=%s elapsed_s=%.2f outcome=pending",
+            employee_id,
+            job_id,
+            attempt,
+            elapsed,
+        )
+        self._diagnose_sql_visibility_timeout(
+            operation="create",
+            employee_id=employee_id,
+            expected_version=1,
+            job_id=job_id,
+            last_sql_record=last_record,
+        )
 
         raise WriteVerificationPendingError(
             f"Write {job_id} completed but employee {employee_id} "
@@ -694,24 +875,72 @@ class FabricEmployeeRepository:
         *,
         job_id: str,
     ) -> EmployeeRecord:
-        """Poll SQL until version and updated fields match the submitted write."""
-        record = self.get_by_id(employee_id)
-        if record is not None and self._update_reflected(record, employee):
-            return record
+        """Poll SQL until version and updated fields match the submitted write.
 
-        for delay in _SQL_VISIBILITY_BACKOFF_SECONDS:
+        Each attempt uses a new ODBC connection, closed before any retry sleep.
+        """
+        started = time.perf_counter()
+        attempt = 0
+        expected_sql_version = employee.expected_version + 1
+        last_sql_version: Optional[int] = None
+        last_record: Optional[EmployeeRecord] = None
+        while True:
+            attempt += 1
+            record = self._read_visibility_once(employee_id)
+            last_record = record
+            elapsed = time.perf_counter() - started
+            last_sql_version = record.version if record is not None else None
+            if record is not None and self._update_reflected(record, employee):
+                logger.info(
+                    "SQL update visibility confirmed employee_id=%s job_id=%s "
+                    "sql_version=%s expected_version=%s attempt=%s "
+                    "elapsed_s=%.2f outcome=sql_visibility_confirmed",
+                    employee_id,
+                    job_id,
+                    last_sql_version,
+                    employee.expected_version,
+                    attempt,
+                    elapsed,
+                )
+                return record
+            if attempt > len(_SQL_VISIBILITY_BACKOFF_SECONDS):
+                break
+            delay = _SQL_VISIBILITY_BACKOFF_SECONDS[attempt - 1]
             logger.info(
                 "SQL update visibility lag employee_id=%s job_id=%s "
-                "expected_version=%s; retry in %ss",
+                "sql_version=%s expected_sql_version=%s expected_version=%s "
+                "attempt=%s elapsed_s=%.2f; retry in %ss",
                 employee_id,
                 job_id,
+                last_sql_version,
+                expected_sql_version,
                 employee.expected_version,
+                attempt,
+                elapsed,
                 delay,
             )
             self._sleep(delay)
-            record = self.get_by_id(employee_id)
-            if record is not None and self._update_reflected(record, employee):
-                return record
+
+        elapsed = time.perf_counter() - started
+        logger.info(
+            "SQL update visibility timeout employee_id=%s job_id=%s "
+            "sql_version=%s expected_sql_version=%s expected_version=%s "
+            "attempts=%s elapsed_s=%.2f outcome=pending",
+            employee_id,
+            job_id,
+            last_sql_version,
+            expected_sql_version,
+            employee.expected_version,
+            attempt,
+            elapsed,
+        )
+        self._diagnose_sql_visibility_timeout(
+            operation="update",
+            employee_id=employee_id,
+            expected_version=expected_sql_version,
+            job_id=job_id,
+            last_sql_record=last_record,
+        )
 
         raise WriteVerificationPendingError(
             f"Write {job_id} completed but employee {employee_id} "

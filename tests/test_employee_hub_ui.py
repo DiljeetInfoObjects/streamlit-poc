@@ -7,14 +7,16 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from config.settings import AuthMode, DataBackend
+from config.settings import AuthMode, DataBackend, FabricWriteMode
 from services.auth import AuthError
 from services.employee_hub_ui import (
+    ProcessOnceGate,
     apply_mid_session_auth_failure,
     bump_directory_cache_generation,
     clear_directory_load_gate,
     clear_mutation_notice,
     directory_summary,
+    fabric_api_token_warmup_required,
     fabric_backend_requires_app_auth,
     friendly_auth_error,
     friendly_directory_error,
@@ -24,8 +26,10 @@ from services.employee_hub_ui import (
     prepare_retry_connection,
     prepare_retry_directory_load,
     record_mutation_notice,
+    reset_sql_warmup_process_gate_for_tests,
     should_auto_warm_app_credentials,
     should_initial_load_directory,
+    sql_warmup_process_gate,
     uses_interactive_browser_auth,
     uses_managed_identity_auth,
 )
@@ -55,6 +59,49 @@ def _hub_state(**overrides) -> dict:
 def test_fabric_requires_app_auth_not_local():
     assert fabric_backend_requires_app_auth(DataBackend.FABRIC) is True
     assert fabric_backend_requires_app_auth(DataBackend.LOCAL) is False
+
+
+def test_fabric_api_token_warmup_skipped_only_for_delta_rs():
+    assert fabric_api_token_warmup_required(FabricWriteMode.NOTEBOOK) is True
+    assert fabric_api_token_warmup_required("notebook") is True
+    assert fabric_api_token_warmup_required(FabricWriteMode.DELTA_RS) is False
+    assert fabric_api_token_warmup_required("delta_rs") is False
+
+
+def test_process_once_gate_runs_once_even_when_work_fails():
+    gate = ProcessOnceGate()
+    assert gate.try_enter(enabled=False) is False
+    assert gate.done is False
+    assert gate.try_enter(enabled=True) is True
+    assert gate.done is True
+    assert gate.try_enter(enabled=True) is False
+    # Disabled after first enter still stays done (non-fatal failure path).
+    assert gate.try_enter(enabled=False) is False
+
+
+def test_sql_warmup_process_gate_once_per_process_and_fresh_after_reset():
+    reset_sql_warmup_process_gate_for_tests()
+    gate = sql_warmup_process_gate()
+    assert gate.try_enter(enabled=True) is True
+    # Repeated calls in the same process must not re-enter.
+    assert sql_warmup_process_gate().try_enter(enabled=True) is False
+    assert sql_warmup_process_gate() is gate
+    # Fresh process (simulated) gets a new gate that can enter again.
+    reset_sql_warmup_process_gate_for_tests()
+    fresh = sql_warmup_process_gate()
+    assert fresh is not gate
+    assert fresh.try_enter(enabled=True) is True
+    reset_sql_warmup_process_gate_for_tests()
+
+
+def test_sql_warmup_failure_path_still_blocks_retry():
+    """Marking done before work means failure remains non-fatal and one-shot."""
+    reset_sql_warmup_process_gate_for_tests()
+    gate = sql_warmup_process_gate()
+    assert gate.try_enter(enabled=True) is True
+    # Caller catches exception; gate must not allow another attempt.
+    assert gate.try_enter(enabled=True) is False
+    reset_sql_warmup_process_gate_for_tests()
 
 
 def test_auth_mode_helpers():

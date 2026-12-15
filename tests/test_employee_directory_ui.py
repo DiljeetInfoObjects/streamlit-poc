@@ -26,9 +26,13 @@ from services.employee_directory_ui import (
     form_display_values,
     is_editor_open_for,
     only_one_editor_open,
+    apply_confirmed_overlay,
     open_edit_session,
     open_edit_session_from_row,
     open_inline_editor,
+    prune_confirmed_records,
+    remember_confirmed_record,
+    sync_directory_with_confirmed,
     queue_inline_update,
     should_execute_pending_update,
     status_index,
@@ -558,3 +562,97 @@ def test_occ_conflict_reenables_form_with_reload(tmp_path):
     assert state["edit_conflict"]["actual_version"] == 2
     assert state["edit_draft"]["name"] == "Conflict Attempt"
     assert can_open_or_switch_editor(state) is True
+
+
+def test_sql_directory_does_not_overwrite_newer_confirmed_record():
+    sql = pd.DataFrame(
+        [
+            {
+                "employee_id": 9,
+                "name": "Stale",
+                "department": "Sales",
+                "salary": 1,
+                "status": "Active",
+                "version": 1,
+            }
+        ]
+    )
+    confirmed = {
+        9: {
+            "employee_id": 9,
+            "name": "Confirmed",
+            "department": "Engineering",
+            "salary": 50,
+            "status": "Active",
+            "version": 2,
+        }
+    }
+    shown = apply_confirmed_overlay(sql, confirmed)
+    row = shown.iloc[0]
+    assert row["name"] == "Confirmed"
+    assert int(row["version"]) == 2
+    assert int(row["salary"]) == 50
+    assert row["department"] == "Engineering"
+    # SQL frame itself is unchanged.
+    assert sql.iloc[0]["name"] == "Stale"
+
+
+def test_create_overlay_appends_until_sql_returns_the_row():
+    sql = pd.DataFrame(
+        columns=["employee_id", "name", "department", "salary", "status", "version"]
+    )
+    state: dict = {}
+    remember_confirmed_record(state, _record(employee_id=42, name="New", version=1))
+    shown = sync_directory_with_confirmed(state, sql)
+    assert list(shown["employee_id"].astype(int)) == [42]
+    assert int(shown.iloc[0]["version"]) == 1
+    assert 42 in state["confirmed_records"]
+
+    caught_up = pd.DataFrame(
+        [
+            {
+                "employee_id": 42,
+                "name": "New",
+                "department": "Sales",
+                "salary": 10,
+                "status": "Active",
+                "version": 1,
+            }
+        ]
+    )
+    shown = sync_directory_with_confirmed(state, caught_up)
+    assert state["confirmed_records"] == {}
+    assert shown.iloc[0]["name"] == "New"
+    assert int(shown.iloc[0]["version"]) == 1
+
+
+def test_update_overlay_drops_once_sql_reaches_confirmed_version():
+    state: dict = {}
+    remember_confirmed_record(
+        state, _record(employee_id=7, name="Edited", version=3, salary=80)
+    )
+    stale = pd.DataFrame(
+        [
+            {
+                "employee_id": 7,
+                "name": "Old",
+                "department": "Sales",
+                "salary": 10,
+                "status": "Active",
+                "version": 2,
+            }
+        ]
+    )
+    shown = sync_directory_with_confirmed(state, stale)
+    assert shown.iloc[0]["name"] == "Edited"
+    assert int(shown.iloc[0]["version"]) == 3
+    assert 7 in state["confirmed_records"]
+
+    current = stale.copy()
+    current.loc[0, "name"] = "Edited"
+    current.loc[0, "version"] = 3
+    current.loc[0, "salary"] = 80
+    shown = sync_directory_with_confirmed(state, current)
+    assert state["confirmed_records"] == {}
+    assert shown.iloc[0]["name"] == "Edited"
+    assert prune_confirmed_records({}, current) == {}

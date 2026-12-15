@@ -96,6 +96,21 @@ class Settings(BaseSettings):
         default=300, alias="FABRIC_JOB_POLL_TIMEOUT_SECONDS", ge=10
     )
 
+    # ODBC / SQL analytics read tuning (POC). Values are seconds / booleans — not secrets.
+    fabric_sql_odbc_pooling: bool = Field(
+        default=True, alias="FABRIC_SQL_ODBC_POOLING"
+    )
+    fabric_sql_login_timeout_seconds: int = Field(
+        default=30, alias="FABRIC_SQL_LOGIN_TIMEOUT_SECONDS", ge=1, le=300
+    )
+    fabric_sql_connection_timeout_seconds: int = Field(
+        default=30, alias="FABRIC_SQL_CONNECTION_TIMEOUT_SECONDS", ge=1, le=300
+    )
+    # Optional one-shot SELECT 1 after auth (process-scoped). Default off.
+    fabric_sql_warmup_enabled: bool = Field(
+        default=False, alias="FABRIC_SQL_WARMUP_ENABLED"
+    )
+
     # --- App ---
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     streamlit_server_port: int = Field(default=8501, alias="STREAMLIT_SERVER_PORT")

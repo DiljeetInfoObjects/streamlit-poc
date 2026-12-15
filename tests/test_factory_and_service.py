@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from config.settings import Settings, clear_settings_cache
+from services.employee_models import EmployeeRecord
 from services.employee_service import EmployeeService
 from services.repositories.base import (
     BackendConfigurationError,
@@ -96,6 +97,44 @@ def test_service_update_requires_version(tmp_path):
         name="Ava Renamed",
     )
     assert timed.value.version == 2
+
+
+def test_service_edit_prefers_authoritative_record_over_sql():
+    class _Repo:
+        backend_name = "FABRIC"
+
+        def get_by_id(self, employee_id):
+            return EmployeeRecord(
+                employee_id=employee_id,
+                name="Stale SQL",
+                department="Sales",
+                salary=1,
+                status="Active",
+                version=1,
+            )
+
+        def get_authoritative_employee(self, employee_id):
+            return EmployeeRecord(
+                employee_id=employee_id,
+                name="From Delta",
+                department="Engineering",
+                salary=90,
+                status="Active",
+                version=4,
+            )
+
+    timed = EmployeeService(_Repo()).get_employee_for_edit(9)
+    assert timed.value.name == "From Delta"
+    assert timed.value.version == 4
+    assert timed.value.salary == 90
+
+
+def test_service_edit_falls_back_to_get_by_id(tmp_path):
+    service = EmployeeService(SqliteEmployeeRepository(tmp_path / "edit.db"))
+    timed = service.get_employee_for_edit(1001)
+    assert timed.value is not None
+    assert timed.value.employee_id == 1001
+    assert timed.value.version == service.get_employee(1001).value.version
 
 
 def test_service_times_operations(tmp_path):

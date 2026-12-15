@@ -591,6 +591,14 @@ class FabricDeltaWriteService:
             when_matched_update_all=True,
             operation="update_employee",
         )
+        logger.info(
+            "Delta update commit succeeded employee_id=%s expected_version=%s "
+            "new_version=%s outcome=delta_commit_ok metrics_keys=%s",
+            employee_id,
+            employee.expected_version,
+            new_version,
+            sorted(metrics.keys()) if metrics else [],
+        )
 
         after = self.get_employee(employee_id)
         if after is None:
@@ -607,8 +615,9 @@ class FabricDeltaWriteService:
             )
 
         logger.info(
-            "Delta update succeeded employee_id=%s version=%s",
+            "Delta update read-back confirmed employee_id=%s version=%s "
+            "outcome=delta_readback_confirmed",
             employee_id,
-            new_version,
+            after.version,
         )
         return after

@@ -50,6 +50,13 @@ class EmployeeService:
     def check_connection(self) -> ConnectionStatus:
         return self._repo.check_connection()
 
+    def warmup_sql_read(self) -> float:
+        """Optional lightweight SQL round-trip; no-op if repo lacks warm-up."""
+        warmup = getattr(self._repo, "warmup_sql_read", None)
+        if warmup is None:
+            return 0.0
+        return float(warmup())
+
     def list_employees(
         self,
         *,
@@ -76,6 +83,23 @@ class EmployeeService:
             raise ValueError("employee_id must be a positive integer")
         started = time.perf_counter()
         record = self._repo.get_by_id(employee_id)
+        return TimedResult(
+            value=record, duration_seconds=time.perf_counter() - started
+        )
+
+    def get_employee_for_edit(self, employee_id: int) -> TimedResult:
+        """Record and version used to open an edit form.
+
+        Fabric delta_rs reads OneLake. Other backends use ``get_by_id``.
+        """
+        if employee_id <= 0:
+            raise ValueError("employee_id must be a positive integer")
+        started = time.perf_counter()
+        reader = getattr(self._repo, "get_authoritative_employee", None)
+        if reader is not None:
+            record = reader(employee_id)
+        else:
+            record = self._repo.get_by_id(employee_id)
         return TimedResult(
             value=record, duration_seconds=time.perf_counter() - started
         )

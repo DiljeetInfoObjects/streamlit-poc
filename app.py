@@ -10,7 +10,13 @@ import pandas as pd
 import streamlit as st
 from pydantic import ValidationError
 
-from config.settings import AuthMode, DataBackend, clear_settings_cache, get_settings
+from config.settings import (
+    AuthMode,
+    DataBackend,
+    FabricWriteMode,
+    clear_settings_cache,
+    get_settings,
+)
 from services.auth import AuthError, TokenAudience, get_authenticator
 from services.employee_directory_ui import (
     DIRECTORY_COL_WEIGHTS,
@@ -28,16 +34,20 @@ from services.employee_directory_ui import (
     form_display_values,
     get_pending_update,
     is_editor_open_for,
-    open_edit_session_from_row,
+    open_edit_session,
     open_inline_editor,
+    remember_confirmed_record,
+    sync_directory_with_confirmed,
     queue_inline_update,
     should_execute_pending_update,
 )
 from services.employee_hub_ui import (
+    ProcessOnceGate,
     apply_mid_session_auth_failure,
     auth_mode_caption,
     bump_directory_cache_generation,
     clear_mutation_notice,
+    fabric_api_token_warmup_required,
     fabric_backend_requires_app_auth,
     friendly_auth_error,
     friendly_directory_error,
@@ -49,6 +59,7 @@ from services.employee_hub_ui import (
     record_mutation_notice,
     should_auto_warm_app_credentials,
     should_initial_load_directory,
+    sql_warmup_process_gate,
 )
 from services.employee_models import ALLOWED_DEPARTMENTS, EmployeeStatus
 from services.employee_service import EmployeeService
@@ -142,12 +153,24 @@ def _init_session() -> None:
         st.session_state.edit_draft = None
     if "row_success" not in st.session_state:
         st.session_state.row_success = None
+    if "confirmed_records" not in st.session_state:
+        st.session_state.confirmed_records = {}
 
 
 @st.cache_resource
 def _build_service() -> EmployeeService:
     repo = create_employee_repository(settings)
     return EmployeeService(repo)
+
+
+@st.cache_resource
+def _sql_warmup_gate() -> ProcessOnceGate:
+    """Process-scoped warm-up gate via Streamlit cache_resource + module singleton.
+
+    Do not assign ``ProcessOnceGate()`` at app.py module level: the main script
+    re-executes on every Streamlit rerun and would recreate the gate.
+    """
+    return sql_warmup_process_gate()
 
 
 def _get_service() -> EmployeeService | None:
@@ -252,7 +275,13 @@ def _ensure_app_auth() -> bool:
         with st.spinner(label):
             auth = get_authenticator(settings)
             auth.get_token_info(TokenAudience.FABRIC_SQL)
-            auth.get_token_info(TokenAudience.FABRIC_API)
+            if fabric_api_token_warmup_required(settings.fabric_write_mode):
+                auth.get_token_info(TokenAudience.FABRIC_API)
+            elif settings.fabric_write_mode == FabricWriteMode.DELTA_RS:
+                logger.info(
+                    "Skipping Fabric REST API token warm-up "
+                    "(FABRIC_WRITE_MODE=delta_rs)"
+                )
         st.session_state.auth_ready = True
         st.session_state.auth_error = None
         st.session_state.auth_retry_required = False
@@ -265,6 +294,33 @@ def _ensure_app_auth() -> bool:
         )
         logger.error("App credential warm-up failed: %s", type(exc).__name__)
         return False
+
+
+def _run_sql_warmup_once(service: EmployeeService) -> None:
+    """Optional lightweight SQL round-trip once per process; failures are non-fatal.
+
+    Default off (``FABRIC_SQL_WARMUP_ENABLED=false``) until measured safe in App Service.
+    Gate is process-scoped via ``st.cache_resource`` + imported-module singleton —
+    not session_state and not an app.py module-level assignment.
+    """
+    if not settings.fabric_sql_warmup_enabled:
+        return
+    gate = _sql_warmup_gate()
+    if not gate.try_enter(enabled=True):
+        return
+    try:
+        started = time.perf_counter()
+        service.warmup_sql_read()
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.info(
+            "fabric_sql.warmup outcome=ok duration_ms=%.1f",
+            elapsed_ms,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "fabric_sql.warmup outcome=failed non_fatal=true error_type=%s",
+            type(exc).__name__,
+        )
 
 
 def _ensure_ready() -> bool:
@@ -307,7 +363,9 @@ def _refresh_directory(
             bypass_cache=bypass_cache,
         )
         duration = time.perf_counter() - load_started
-        st.session_state.employees_df = df
+        st.session_state.employees_df = sync_directory_with_confirmed(
+            st.session_state, df
+        )
         st.session_state.last_duration = duration
         st.session_state.directory_load_error = None
         mark_directory_load_attempted(st.session_state)
@@ -542,6 +600,7 @@ def _execute_pending_update(
             version=timed.value.version,
             duration_seconds=timed.duration_seconds,
         )
+        remember_confirmed_record(st.session_state, timed.value)
         record_mutation_notice(
             st.session_state,
             operation="update",
@@ -616,7 +675,7 @@ def _handle_reload_latest(service: EmployeeService, emp_id: int) -> None:
     if not _ensure_ready():
         return
     try:
-        timed = service.get_employee(emp_id)
+        timed = service.get_employee_for_edit(emp_id)
         record = timed.value
         if record is None:
             apply_update_failure(
@@ -765,10 +824,21 @@ def render_employee_directory(service: EmployeeService) -> None:
                 use_container_width=True,
                 disabled=edit_locked,
             ):
-                if _ensure_ready() and open_inline_editor(
-                    st.session_state, open_edit_session_from_row(row)
-                ):
-                    st.rerun()
+                if _ensure_ready():
+                    try:
+                        timed = service.get_employee_for_edit(emp_id)
+                    except (RepositoryError, AuthError, ValueError) as exc:
+                        st.error(f"Could not open employee {emp_id}: {exc}")
+                    else:
+                        record = timed.value
+                        if record is None:
+                            st.error(
+                                f"Employee {emp_id} was not found in the write store."
+                            )
+                        elif open_inline_editor(
+                            st.session_state, open_edit_session(record)
+                        ):
+                            st.rerun()
                 elif editor_controls_locked(st.session_state):
                     st.warning("Wait for the in-progress update to finish.")
 
@@ -881,6 +951,7 @@ def _submit_create(
         st.session_state.last_idempotency_key = timed.idempotency_key
         st.session_state.last_job_id = timed.job_id
         st.session_state.show_create = False
+        remember_confirmed_record(st.session_state, timed.value)
         record_mutation_notice(
             st.session_state,
             operation="create",
@@ -967,6 +1038,7 @@ def main() -> None:
             st.rerun()
         return
 
+    _run_sql_warmup_once(service)
     _ensure_directory_loaded(service)
     render_employee_directory(service)
     render_create_employee(service)

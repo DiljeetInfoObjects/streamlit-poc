@@ -46,6 +46,51 @@ def _repo(read=None, write=None, sleep_fn=None) -> FabricEmployeeRepository:
     )
 
 
+def _install_per_attempt_connections(read: MagicMock) -> dict:
+    """Each ``open_connection()`` yields a new connection and records close order.
+
+    ``conn.close`` is invoked only by ``close_odbc_connection``. The mock
+    context manager's ``__exit__`` does not close, so a ``close`` event proves
+    the explicit close.
+    """
+    state: dict = {"conns": [], "events": []}
+
+    def open_connection():
+        index = len(state["conns"])
+        conn = MagicMock(name=f"odbc_conn_{index}")
+        conn.closed = False
+
+        def close():
+            conn.closed = True
+            state["events"].append(("close", index))
+
+        conn.close.side_effect = close
+        cm = MagicMock(name=f"odbc_cm_{index}")
+
+        def exit_cm(*_args):
+            state["events"].append(("exit", index))
+            return False
+
+        cm.__enter__.return_value = conn
+        cm.__exit__.side_effect = exit_cm
+        state["conns"].append(conn)
+        return cm
+
+    read.open_connection.side_effect = open_connection
+    return state
+
+
+def _sleep_after_close(state: dict) -> MagicMock:
+    """Fail if any visibility connection is still open when a retry sleeps."""
+
+    def _sleep(delay: float) -> None:
+        assert state["conns"], "slept before a visibility connection was opened"
+        assert all(conn.closed is True for conn in state["conns"])
+        state["events"].append(("sleep", delay))
+
+    return MagicMock(side_effect=_sleep)
+
+
 def _completed_job(job_id: str = "j1") -> NotebookJobResult:
     return NotebookJobResult(
         job_id=job_id,
@@ -407,6 +452,7 @@ def test_create_immediate_sql_visibility():
     read = MagicMock()
     write = MagicMock()
     sleep = MagicMock()
+    state = _install_per_attempt_connections(read)
     read.get_employee.return_value = _employee_series(employee_id=9)
     write.create_employee.return_value = _completed_job("j-vis-imm")
     record = _repo(read=read, write=write, sleep_fn=sleep).create(
@@ -423,12 +469,18 @@ def test_create_immediate_sql_visibility():
     sleep.assert_not_called()
     write.create_employee.assert_called_once()
     assert write.submit_notebook_job.call_count == 0
+    assert read.open_connection.call_count == 1
+    conn = state["conns"][0]
+    read.get_employee.assert_called_once_with(9, connection=conn)
+    assert state["events"] == [("close", 0), ("exit", 0)]
+    assert conn.closed is True
 
 
 def test_create_delayed_sql_visibility():
     read = MagicMock()
     write = MagicMock()
-    sleep = MagicMock()
+    state = _install_per_attempt_connections(read)
+    sleep = _sleep_after_close(state)
     read.get_employee.side_effect = [
         None,
         None,
@@ -450,12 +502,28 @@ def test_create_delayed_sql_visibility():
     write.create_employee.assert_called_once()
     assert write.submit_notebook_job.call_count == 0
     assert write.update_employee.call_count == 0
+    assert read.get_employee.call_count == 3
+    assert [c.kwargs.get("connection") for c in read.get_employee.call_args_list] == (
+        state["conns"]
+    )
+    assert read.open_connection.call_count == 3
+    assert state["events"] == [
+        ("close", 0),
+        ("exit", 0),
+        ("sleep", 2),
+        ("close", 1),
+        ("exit", 1),
+        ("sleep", 4),
+        ("close", 2),
+        ("exit", 2),
+    ]
 
 
 def test_create_sql_still_invisible_is_pending_not_failed():
     read = MagicMock()
     write = MagicMock()
-    sleep = MagicMock()
+    state = _install_per_attempt_connections(read)
+    sleep = _sleep_after_close(state)
     read.get_employee.return_value = None
     write.create_employee.return_value = _completed_job("j-vis-miss")
     with pytest.raises(WriteVerificationPendingError) as excinfo:
@@ -478,12 +546,134 @@ def test_create_sql_still_invisible_is_pending_not_failed():
     )
     write.create_employee.assert_called_once()
     assert write.submit_notebook_job.call_count == 0
+    polls = len(_SQL_VISIBILITY_BACKOFF_SECONDS) + 1
+    with_conn = [
+        c
+        for c in read.get_employee.call_args_list
+        if c.kwargs.get("connection") is not None
+    ]
+    fresh = [
+        c
+        for c in read.get_employee.call_args_list
+        if c.kwargs.get("connection") is None
+    ]
+    assert len(with_conn) == polls
+    assert [c.kwargs["connection"] for c in with_conn] == state["conns"]
+    assert len(fresh) == 1
+    assert read.open_connection.call_count == polls
+    assert all(conn.closed is True for conn in state["conns"])
+
+
+def test_create_visibility_closes_connection_on_read_error():
+    read = MagicMock()
+    write = MagicMock()
+    sleep = MagicMock()
+    state = _install_per_attempt_connections(read)
+    from services.fabric_read import FabricReadError
+
+    read.get_employee.side_effect = FabricReadError("sql down")
+    write.create_employee.return_value = _completed_job("j-vis-err")
+    with pytest.raises(RepositoryError, match="sql down"):
+        _repo(read=read, write=write, sleep_fn=sleep).create(
+            EmployeeCreate(
+                employee_id=9,
+                name="N",
+                department="Sales",
+                salary=10,
+                status=EmployeeStatus.ACTIVE,
+            ),
+            idempotency_key="key-vis-err",
+        )
+    assert state["events"] == [("close", 0), ("exit", 0)]
+    sleep.assert_not_called()
+
+
+def test_visibility_backoff_schedule_and_max_elapsed():
+    """Restored (2,4,8,12) so SQL lag past ~12s can still confirm."""
+    assert _SQL_VISIBILITY_BACKOFF_SECONDS == (2, 4, 8, 12)
+    assert sum(_SQL_VISIBILITY_BACKOFF_SECONDS) == 26
+
+
+def test_create_visibility_survives_realistic_sql_lag():
+    """Confirm after four empty polls (uses full early backoff window)."""
+    read = MagicMock()
+    write = MagicMock()
+    state = _install_per_attempt_connections(read)
+    sleep = _sleep_after_close(state)
+    read.get_employee.side_effect = [
+        None,
+        None,
+        None,
+        None,
+        _employee_series(employee_id=9),
+    ]
+    write.create_employee.return_value = _completed_job("j-vis-lag")
+    record = _repo(read=read, write=write, sleep_fn=sleep).create(
+        EmployeeCreate(
+            employee_id=9,
+            name="N",
+            department="Sales",
+            salary=10,
+            status=EmployeeStatus.ACTIVE,
+        ),
+        idempotency_key="key-vis-lag",
+    )
+    assert record.employee_id == 9
+    assert [c.args[0] for c in sleep.call_args_list] == [2, 4, 8, 12]
+    assert read.get_employee.call_count == 5
+    assert [c.kwargs.get("connection") for c in read.get_employee.call_args_list] == (
+        state["conns"]
+    )
+    assert read.open_connection.call_count == 5
+    assert len({id(conn) for conn in state["conns"]}) == 5
+    assert all(conn.closed is True for conn in state["conns"])
+
+
+def test_create_later_connection_confirms_after_earlier_misses():
+    """A later fresh connection can see the row the earlier connections missed."""
+    read = MagicMock()
+    write = MagicMock()
+    state = _install_per_attempt_connections(read)
+    sleep = _sleep_after_close(state)
+    visible = _employee_series(employee_id=9, version=1)
+
+    def get_employee(employee_id, connection=None):
+        assert connection is state["conns"][-1]
+        if len(state["conns"]) < 3:
+            return None
+        return visible
+
+    read.get_employee.side_effect = get_employee
+    write.create_employee.return_value = _completed_job("j-vis-fresh")
+    record = _repo(read=read, write=write, sleep_fn=sleep).create(
+        EmployeeCreate(
+            employee_id=9,
+            name="N",
+            department="Sales",
+            salary=10,
+            status=EmployeeStatus.ACTIVE,
+        ),
+        idempotency_key="key-vis-fresh",
+    )
+    assert record.employee_id == 9
+    assert record.version == 1
+    assert len(state["conns"]) == 3
+    assert sleep.call_args_list == [((2,),), ((4,),)]
+    write.create_employee.assert_called_once()
+    assert all(conn.closed is True for conn in state["conns"])
+    closes = [event for event in state["events"] if event[0] == "close"]
+    sleeps = [event for event in state["events"] if event[0] == "sleep"]
+    assert closes == [("close", 0), ("close", 1), ("close", 2)]
+    assert sleeps == [("sleep", 2), ("sleep", 4)]
+    assert state["events"].index(("close", 0)) < state["events"].index(("sleep", 2))
+    assert state["events"].index(("close", 1)) < state["events"].index(("sleep", 4))
 
 
 def test_update_immediate_sql_visibility_checks_version_and_fields():
     read = MagicMock()
     write = MagicMock()
     sleep = MagicMock()
+    state = _install_per_attempt_connections(read)
     # Pre-check (exists) then post-write verification
     read.get_employee.side_effect = [
         _employee_series(employee_id=42, version=1, name="Old"),
@@ -499,12 +689,19 @@ def test_update_immediate_sql_visibility_checks_version_and_fields():
     sleep.assert_not_called()
     write.update_employee.assert_called_once()
     assert write.submit_notebook_job.call_count == 0
+    # First call is existence check (no connection); second is visibility.
+    assert read.get_employee.call_args_list[0].args == (42,)
+    assert read.get_employee.call_args_list[0].kwargs == {}
+    conn = state["conns"][0]
+    assert read.get_employee.call_args_list[1] == ((42,), {"connection": conn})
+    assert state["events"] == [("close", 0), ("exit", 0)]
 
 
 def test_update_delayed_visibility_while_old_version_still_shown():
     read = MagicMock()
     write = MagicMock()
-    sleep = MagicMock()
+    state = _install_per_attempt_connections(read)
+    sleep = _sleep_after_close(state)
     old = _employee_series(employee_id=42, version=1, name="Old")
     updated = _employee_series(
         employee_id=42, version=2, name="New", department="Sales", salary=99
@@ -528,12 +725,59 @@ def test_update_delayed_visibility_while_old_version_still_shown():
     write.update_employee.assert_called_once()
     assert write.create_employee.call_count == 0
     assert write.submit_notebook_job.call_count == 0
+    visibility_calls = read.get_employee.call_args_list[1:]
+    assert [c.kwargs.get("connection") for c in visibility_calls] == state["conns"]
+    assert len({id(conn) for conn in state["conns"]}) == 3
+    assert state["events"] == [
+        ("close", 0),
+        ("exit", 0),
+        ("sleep", 2),
+        ("close", 1),
+        ("exit", 1),
+        ("sleep", 4),
+        ("close", 2),
+        ("exit", 2),
+    ]
+
+
+def test_update_later_connection_confirms_new_version():
+    """Stale early connections do not block a later connection that shows v2."""
+    read = MagicMock()
+    write = MagicMock()
+    state = _install_per_attempt_connections(read)
+    sleep = _sleep_after_close(state)
+    old = _employee_series(employee_id=42, version=1, name="Old")
+    updated = _employee_series(employee_id=42, version=2, name="New", salary=99)
+
+    def get_employee(employee_id, connection=None):
+        if connection is None:
+            return old
+        if state["conns"].index(connection) < 2:
+            return old
+        return updated
+
+    read.get_employee.side_effect = get_employee
+    write.update_employee.return_value = _completed_job("j-upd-fresh")
+    record = _repo(read=read, write=write, sleep_fn=sleep).update(
+        42,
+        EmployeeUpdate(employee_id=42, expected_version=1, name="New", salary=99),
+    )
+    assert record.version == 2
+    assert record.name == "New"
+    assert record.salary == 99
+    assert len(state["conns"]) == 3
+    assert sleep.call_args_list == [((2,),), ((4,),)]
+    write.update_employee.assert_called_once()
+    assert all(conn.closed is True for conn in state["conns"])
+    assert state["events"].index(("close", 0)) < state["events"].index(("sleep", 2))
+    assert state["events"].index(("close", 1)) < state["events"].index(("sleep", 4))
 
 
 def test_update_sql_never_reflects_is_pending_not_failed():
     read = MagicMock()
     write = MagicMock()
-    sleep = MagicMock()
+    state = _install_per_attempt_connections(read)
+    sleep = _sleep_after_close(state)
     stale = _employee_series(employee_id=42, version=1, name="Old")
     read.get_employee.return_value = stale
     write.update_employee.return_value = _completed_job("j-upd-miss")
@@ -548,6 +792,9 @@ def test_update_sql_never_reflects_is_pending_not_failed():
     assert [c.args[0] for c in sleep.call_args_list] == list(
         _SQL_VISIBILITY_BACKOFF_SECONDS
     )
+    polls = len(_SQL_VISIBILITY_BACKOFF_SECONDS) + 1
+    assert read.open_connection.call_count == polls
+    assert all(conn.closed is True for conn in state["conns"])
     write.update_employee.assert_called_once()
     assert write.submit_notebook_job.call_count == 0
 
@@ -556,7 +803,8 @@ def test_update_existence_alone_is_not_success():
     """Row still at old version must keep polling even though employee_id exists."""
     read = MagicMock()
     write = MagicMock()
-    sleep = MagicMock()
+    state = _install_per_attempt_connections(read)
+    sleep = _sleep_after_close(state)
     stale = _employee_series(employee_id=42, version=1, name="Old")
     read.get_employee.return_value = stale
     write.update_employee.return_value = _completed_job("j-upd-stale")
@@ -565,6 +813,15 @@ def test_update_existence_alone_is_not_success():
             42,
             EmployeeUpdate(employee_id=42, expected_version=1, name="New"),
         )
-    # Pre-update existence + immediate verify + one read after each backoff sleep
-    assert read.get_employee.call_count == 2 + len(_SQL_VISIBILITY_BACKOFF_SECONDS)
+    # Pre-check + one connection per poll + one fresh diagnostic read.
+    polls = len(_SQL_VISIBILITY_BACKOFF_SECONDS) + 1
+    assert read.get_employee.call_count == 1 + polls + 1
     write.update_employee.assert_called_once()
+    assert read.open_connection.call_count == polls
+    assert len({id(conn) for conn in state["conns"]}) == polls
+    fresh = [
+        c
+        for c in read.get_employee.call_args_list
+        if c.kwargs.get("connection") is None
+    ]
+    assert len(fresh) == 2

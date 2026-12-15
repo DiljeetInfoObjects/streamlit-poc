@@ -8,7 +8,12 @@ import pandas as pd
 import pytest
 
 from config.settings import FabricWriteMode, Settings
-from services.employee_models import EmployeeCreate, EmployeeStatus, EmployeeUpdate
+from services.employee_models import (
+    EmployeeCreate,
+    EmployeeRecord,
+    EmployeeStatus,
+    EmployeeUpdate,
+)
 from services.fabric_delta_write import (
     DeltaCommitConflictError,
     DeltaCommitUncertainError,
@@ -169,13 +174,14 @@ class TestDeltaRsMode:
 
     def test_update_calls_only_delta_writer(self):
         read = MagicMock()
-        read.get_employee.side_effect = [
-            _employee_series(version=1),  # pre-check
-            _employee_series(version=2, name="New"),  # visibility
-        ]
         write = MagicMock()
         delta = MagicMock()
-        delta.update_employee.return_value = MagicMock(version=2, name="New")
+        delta.get_employee.return_value = MagicMock(
+            employee_id=9, version=1, name="Old"
+        )
+        delta.update_employee.return_value = MagicMock(
+            employee_id=9, version=2, name="New"
+        )
 
         repo = FabricEmployeeRepository(
             _delta_settings(),
@@ -190,6 +196,7 @@ class TestDeltaRsMode:
         )
         assert updated.version == 2
         delta.update_employee.assert_called_once()
+        read.open_connection.assert_not_called()
         write.update_employee.assert_not_called()
         write.submit_notebook_job.assert_not_called()
 
@@ -250,9 +257,10 @@ class TestDeltaRsMode:
             repo.create(_create_payload(), idempotency_key="k-dup")
 
     def test_occ_conflict(self):
+        """Stale form version is rejected from the latest Delta row."""
         read = MagicMock()
-        read.get_employee.return_value = _employee_series(version=3)
         delta = MagicMock()
+        delta.get_employee.return_value = MagicMock(employee_id=9, version=3)
         delta.update_employee.side_effect = ConcurrencyConflictError(
             9, expected_version=1, actual_version=3
         )
@@ -263,19 +271,21 @@ class TestDeltaRsMode:
             delta_write_service=delta,
             sleep_fn=MagicMock(),
         )
-        with pytest.raises(ConcurrencyConflictError):
+        with pytest.raises(ConcurrencyConflictError) as excinfo:
             repo.update(
                 9,
                 EmployeeUpdate(employee_id=9, expected_version=1, name="X"),
             )
+        assert excinfo.value.actual_version == 3
+        delta.update_employee.assert_not_called()
+        read.open_connection.assert_not_called()
 
     def test_partial_update_forwarded(self):
         read = MagicMock()
-        read.get_employee.side_effect = [
-            _employee_series(version=1, department="Sales"),
-            _employee_series(version=2, department="HR", name="N"),
-        ]
         delta = MagicMock()
+        delta.get_employee.return_value = MagicMock(
+            employee_id=9, version=1, name="N", department="Sales"
+        )
         delta.update_employee.return_value = MagicMock(version=2)
         repo = FabricEmployeeRepository(
             _delta_settings(),
@@ -293,32 +303,90 @@ class TestDeltaRsMode:
         assert args.args[1].department == "HR"
         assert args.args[1].name is None
 
-    def test_sql_visibility_delay_after_delta_create(self):
+    def test_create_returns_after_delta_readback_without_sql_wait(self):
+        """SQL lag does not block a verified Delta create."""
         read = MagicMock()
-        read.get_employee.side_effect = [
-            None,  # visibility attempt 1
-            None,  # after first sleep
-            _employee_series(version=1),
-        ]
+        read.get_employee.return_value = None
         delta = MagicMock()
-        delta.create_employee.return_value = MagicMock(employee_id=9, version=1)
+        confirmed = MagicMock(employee_id=9, version=1, name="N")
+        delta.create_employee.return_value = confirmed
         sleep = MagicMock()
+        write = MagicMock()
         repo = FabricEmployeeRepository(
             _delta_settings(),
             read_service=read,
-            write_service=MagicMock(),
+            write_service=write,
             delta_write_service=delta,
             sleep_fn=sleep,
         )
         record = repo.create(_create_payload(), idempotency_key="k-vis")
-        assert record.employee_id == 9
-        assert sleep.call_count >= 1
+        assert record is confirmed
+        assert record.version == 1
+        sleep.assert_not_called()
+        read.open_connection.assert_not_called()
+        read.get_employee.assert_not_called()
+        delta.create_employee.assert_called_once()
+        write.create_employee.assert_not_called()
+        write.submit_notebook_job.assert_not_called()
 
-    def test_sql_visibility_exhausted_is_pending(self):
+    def test_create_idempotent_replay_does_not_rewrite_or_wait_for_sql(self):
         read = MagicMock()
-        read.get_employee.return_value = None
+        existing = MagicMock(employee_id=9, version=1, name="N")
         delta = MagicMock()
-        delta.create_employee.return_value = MagicMock(employee_id=9, version=1)
+        delta.create_employee.return_value = existing
+        write = MagicMock()
+        repo = FabricEmployeeRepository(
+            _delta_settings(),
+            read_service=read,
+            write_service=write,
+            delta_write_service=delta,
+            sleep_fn=MagicMock(),
+        )
+        first = repo.create(_create_payload(), idempotency_key="same-key")
+        second = repo.create(_create_payload(), idempotency_key="same-key")
+        assert first is existing
+        assert second is existing
+        assert delta.create_employee.call_count == 2
+        read.open_connection.assert_not_called()
+        write.create_employee.assert_not_called()
+
+    def test_update_returns_after_delta_readback_without_sql_wait(self):
+        read = MagicMock()
+        read.get_employee.return_value = _employee_series(version=1, name="Old")
+        delta = MagicMock()
+        delta.get_employee.return_value = MagicMock(
+            employee_id=9, version=1, name="Old", department="Sales", salary=10
+        )
+        confirmed = MagicMock(employee_id=9, version=2, name="New", salary=10)
+        delta.update_employee.return_value = confirmed
+        sleep = MagicMock()
+        write = MagicMock()
+        repo = FabricEmployeeRepository(
+            _delta_settings(),
+            read_service=read,
+            write_service=write,
+            delta_write_service=delta,
+            sleep_fn=sleep,
+        )
+        record = repo.update(
+            9,
+            EmployeeUpdate(employee_id=9, expected_version=1, name="New"),
+        )
+        assert record is confirmed
+        assert record.version == 2
+        sleep.assert_not_called()
+        read.open_connection.assert_not_called()
+        delta.update_employee.assert_called_once()
+        write.update_employee.assert_not_called()
+
+    def test_update_race_after_fresh_read_still_conflicts(self):
+        """Delta OCC still rejects a commit that loses the version race."""
+        read = MagicMock()
+        delta = MagicMock()
+        delta.get_employee.return_value = MagicMock(employee_id=9, version=1)
+        delta.update_employee.side_effect = ConcurrencyConflictError(
+            9, expected_version=1, actual_version=2
+        )
         repo = FabricEmployeeRepository(
             _delta_settings(),
             read_service=read,
@@ -326,9 +394,74 @@ class TestDeltaRsMode:
             delta_write_service=delta,
             sleep_fn=MagicMock(),
         )
-        with pytest.raises(WriteVerificationPendingError) as excinfo:
-            repo.create(_create_payload(), idempotency_key="k-pending")
-        assert excinfo.value.job_id.startswith("delta_rs:")
+        with pytest.raises(ConcurrencyConflictError) as excinfo:
+            repo.update(
+                9,
+                EmployeeUpdate(employee_id=9, expected_version=1, name="Late"),
+            )
+        assert excinfo.value.actual_version == 2
+        delta.update_employee.assert_called_once()
+        read.open_connection.assert_not_called()
+
+    def test_second_update_uses_committed_delta_version(self):
+        read = MagicMock()
+        delta = MagicMock()
+        delta.get_employee.side_effect = [
+            MagicMock(employee_id=9, version=1, name="Old"),
+            MagicMock(employee_id=9, version=2, name="First"),
+        ]
+        delta.update_employee.side_effect = [
+            MagicMock(employee_id=9, version=2, name="First"),
+            MagicMock(employee_id=9, version=3, name="Second"),
+        ]
+        repo = FabricEmployeeRepository(
+            _delta_settings(),
+            read_service=read,
+            write_service=MagicMock(),
+            delta_write_service=delta,
+            sleep_fn=MagicMock(),
+        )
+        first = repo.update(
+            9, EmployeeUpdate(employee_id=9, expected_version=1, name="First")
+        )
+        second = repo.update(
+            9,
+            EmployeeUpdate(
+                employee_id=9, expected_version=first.version, name="Second"
+            ),
+        )
+        assert first.version == 2
+        assert second.version == 3
+        assert delta.update_employee.call_args_list[1].args[1].expected_version == 2
+        read.open_connection.assert_not_called()
+
+    def test_edit_record_comes_from_delta_not_sql(self):
+        read = MagicMock()
+        read.get_employee.return_value = _employee_series(
+            version=1, name="Stale SQL", salary=1
+        )
+        delta = MagicMock()
+        latest = EmployeeRecord(
+            employee_id=9,
+            name="From Delta",
+            department="Engineering",
+            salary=80,
+            status="Active",
+            version=4,
+        )
+        delta.get_employee.return_value = latest
+        repo = FabricEmployeeRepository(
+            _delta_settings(),
+            read_service=read,
+            write_service=MagicMock(),
+            delta_write_service=delta,
+            sleep_fn=MagicMock(),
+        )
+        record = repo.get_authoritative_employee(9)
+        assert record is latest
+        assert record.version == 4
+        assert record.name == "From Delta"
+        read.get_employee.assert_not_called()
 
 
 class TestDeltaReconcile:
@@ -479,18 +612,16 @@ class TestIdempotencyReconcile:
         assert record.name == "Reconciled"
         delta.create_employee.assert_not_called()
 
-    def test_key_matches_onelake_employee_waits_for_sql(self):
+    def test_key_matches_onelake_employee_returns_without_sql_wait(self):
         read = MagicMock()
-        read.get_employee.side_effect = [
-            None,  # after key match, SQL miss
-            _employee_series(version=1),  # visibility
-        ]
+        read.get_employee.return_value = None
         delta = MagicMock()
         delta.get_idempotency_record.return_value = {
             "idempotency_key": "k1",
             "employee_id": 9,
         }
-        delta.get_employee.return_value = MagicMock(employee_id=9, version=1)
+        confirmed = MagicMock(employee_id=9, version=1, name="FromDelta")
+        delta.get_employee.return_value = confirmed
         sleep = MagicMock()
         repo = FabricEmployeeRepository(
             _delta_settings(),
@@ -504,7 +635,9 @@ class TestIdempotencyReconcile:
             employee_id=9,
             idempotency_key="k1",
         )
-        assert record.employee_id == 9
+        assert record is confirmed
+        sleep.assert_not_called()
+        read.open_connection.assert_not_called()
         delta.create_employee.assert_not_called()
 
     def test_key_absent_does_not_assume_failure(self):
@@ -599,11 +732,11 @@ class TestDeltaCommitConflictMapping:
 
     def test_update_conflict_maps_to_concurrency_with_actual_version(self):
         read = MagicMock()
-        read.get_employee.side_effect = [
-            _employee_series(version=2),  # pre-check
-            _employee_series(version=3),  # refresh after conflict
-        ]
         delta = MagicMock()
+        delta.get_employee.side_effect = [
+            MagicMock(employee_id=9, version=2),  # pre-check matches form
+            MagicMock(employee_id=9, version=3),  # lost the commit race
+        ]
         delta.update_employee.side_effect = DeltaCommitConflictError(
             "Delta transaction conflict during update_employee"
         )

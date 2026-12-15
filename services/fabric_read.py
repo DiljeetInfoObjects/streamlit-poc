@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import struct
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import pandas as pd
 
@@ -22,6 +23,37 @@ logger = get_logger(__name__)
 
 # ODBC SQL_COPT_SS_ACCESS_TOKEN attribute used by Microsoft ODBC Driver
 SQL_COPT_SS_ACCESS_TOKEN = 1256
+
+# Set on the connection object after a successful close so a second close is a no-op.
+# pyodbc raises ProgrammingError if Connection.close() runs twice.
+_CLOSED_ATTR = "_fabric_odbc_closed"
+
+
+def close_odbc_connection(conn: Any) -> None:
+    """Close an ODBC connection. A second call does not call ``close()`` again.
+
+    pyodbc's connection context manager commits or rolls back and does not
+    close the connection, so callers must close explicitly. ``Connection.close``
+    raises if the connection is already closed.
+    """
+    if conn is None:
+        return
+    if getattr(conn, "closed", None) is True:
+        return
+    if getattr(conn, _CLOSED_ATTR, None) is True:
+        return
+    try:
+        conn.close()
+    except Exception as exc:  # noqa: BLE001
+        if "closed connection" in str(exc).lower():
+            return
+        logger.warning("ODBC connection close failed: %s", "close_error")
+        return
+    try:
+        setattr(conn, _CLOSED_ATTR, True)
+    except Exception:  # noqa: BLE001
+        # pyodbc connections reject arbitrary attributes. ``closed`` covers them.
+        return
 
 
 class FabricReadError(Exception):
@@ -48,15 +80,31 @@ def _build_token_struct(access_token: str) -> bytes:
     return struct.pack(f"<I{len(token_bytes)}s", len(token_bytes), token_bytes)
 
 
-def _odbc_connection_string(server: str, database: str) -> str:
-    """Build an ODBC connection string for Fabric SQL with Entra token auth."""
-    return (
-        "Driver={ODBC Driver 18 for SQL Server};"
-        f"Server={server},1433;"
-        f"Database={database};"
-        "Encrypt=yes;"
-        "TrustServerCertificate=no;"
-    )
+def _odbc_connection_string(
+    server: str,
+    database: str,
+    *,
+    pooling: bool = True,
+    login_timeout_seconds: int = 30,
+    connection_timeout_seconds: int = 30,
+) -> str:
+    """Build an ODBC connection string for Fabric SQL with Entra token auth.
+
+    Does not embed credentials or tokens — those are passed via
+    ``SQL_COPT_SS_ACCESS_TOKEN``.
+    """
+    parts = [
+        "Driver={ODBC Driver 18 for SQL Server}",
+        f"Server={server},1433",
+        f"Database={database}",
+        "Encrypt=yes",
+        "TrustServerCertificate=no",
+        f"Pooling={'Yes' if pooling else 'No'}",
+        f"LoginTimeout={int(login_timeout_seconds)}",
+        # Connection timeout (seconds) — supported by MS ODBC Driver 18.
+        f"Timeout={int(connection_timeout_seconds)}",
+    ]
+    return ";".join(parts) + ";"
 
 
 class FabricReadService:
@@ -83,7 +131,7 @@ class FabricReadService:
             )
 
         try:
-            with self._connect() as conn:
+            with self.open_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT 1 AS ok")
                 cursor.fetchone()
@@ -136,24 +184,59 @@ class FabricReadService:
         conn_str = _odbc_connection_string(
             self._settings.fabric_sql_server,
             self._settings.fabric_sql_database,
+            pooling=bool(self._settings.fabric_sql_odbc_pooling),
+            login_timeout_seconds=int(
+                self._settings.fabric_sql_login_timeout_seconds
+            ),
+            connection_timeout_seconds=int(
+                self._settings.fabric_sql_connection_timeout_seconds
+            ),
         )
         token_struct = _build_token_struct(token.token)
+        # Never log the connection string (may grow; keep host/db labels only).
         logger.info(
-            "Opening ODBC connection to server=%s database=%s",
+            "Opening ODBC connection to server=%s database=%s pooling=%s",
             self._settings.fabric_sql_server,
             self._settings.fabric_sql_database,
+            bool(self._settings.fabric_sql_odbc_pooling),
         )
         connect_started = time.perf_counter()
         try:
             conn = pyodbc.connect(
                 conn_str,
                 attrs_before={SQL_COPT_SS_ACCESS_TOKEN: token_struct},
+                timeout=int(self._settings.fabric_sql_connection_timeout_seconds),
             )
         except pyodbc.Error as exc:
             raise FabricReadError(f"ODBC connection failed: {exc}") from exc
         connection_ms = (time.perf_counter() - connect_started) * 1000.0
         logger.info("fabric_read.connection_duration_ms=%.1f", connection_ms)
         return conn
+
+    @contextmanager
+    def open_connection(self) -> Iterator[Any]:
+        """Scoped ODBC connection. Not process- or session-global.
+
+        Closes with ``close_odbc_connection`` when the block ends. pyodbc's own
+        connection context manager does not close. Visibility polls must not
+        hold this connection across retry sleeps — open a new one per attempt.
+        """
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            close_odbc_connection(conn)
+
+    def warmup_connection(self) -> float:
+        """Run ``SELECT 1`` once; return elapsed seconds. Raises on failure."""
+        started = time.perf_counter()
+        with self.open_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 AS ok")
+            cursor.fetchone()
+        elapsed = time.perf_counter() - started
+        logger.info("fabric_read.warmup_duration_ms=%.1f", elapsed * 1000.0)
+        return elapsed
 
     def _execute_query_to_dataframe(
         self,
@@ -203,7 +286,6 @@ class FabricReadService:
         """
         total_started = time.perf_counter()
         table = self._settings.employees_qualified_name
-        # version is required for OCC; Lakehouse tables must include it (default 1)
         sql = (
             f"SELECT employee_id, name, department, salary, status, version, "
             f"created_at, updated_at FROM {table} WHERE 1=1"
@@ -228,7 +310,7 @@ class FabricReadService:
         )
 
         try:
-            with self._connect() as conn:
+            with self.open_connection() as conn:
                 df = self._execute_query_to_dataframe(
                     conn, sql, params if params else None
                 )
@@ -247,8 +329,17 @@ class FabricReadService:
         logger.info("Fetched %s employee row(s)", len(df))
         return df
 
-    def get_employee(self, employee_id: int) -> Optional[pd.Series]:
-        """Return a single employee by id, or None if not found."""
+    def get_employee(
+        self,
+        employee_id: int,
+        *,
+        connection: Any = None,
+    ) -> Optional[pd.Series]:
+        """Return a single employee by id, or None if not found.
+
+        When ``connection`` is provided, reuse it (visibility polling). The
+        caller owns that connection's lifecycle.
+        """
         if employee_id <= 0:
             raise ValueError("employee_id must be a positive integer")
 
@@ -258,13 +349,22 @@ class FabricReadService:
             f"SELECT employee_id, name, department, salary, status, version, "
             f"created_at, updated_at FROM {table} WHERE employee_id = ?"
         )
+
+        def _run(conn: Any) -> pd.DataFrame:
+            return self._execute_query_to_dataframe(conn, sql, [employee_id])
+
         try:
-            with self._connect() as conn:
-                df = self._execute_query_to_dataframe(conn, sql, [employee_id])
+            if connection is not None:
+                df = _run(connection)
+            else:
+                with self.open_connection() as conn:
+                    df = _run(conn)
         except (FabricReadError, AuthError):
             raise
         except Exception as exc:  # noqa: BLE001
-            raise FabricReadError(f"Failed to read employee {employee_id}: {exc}") from exc
+            raise FabricReadError(
+                f"Failed to read employee {employee_id}: {exc}"
+            ) from exc
 
         total_ms = (time.perf_counter() - total_started) * 1000.0
         logger.info(
