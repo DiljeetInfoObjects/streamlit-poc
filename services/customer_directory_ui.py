@@ -5,8 +5,9 @@ No Streamlit import. Hidden customer fields are not stored.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
-from typing import Any, Mapping, MutableMapping, Optional
+from typing import Any, Callable, Mapping, MutableMapping, Optional
 
 from services.customer_models import (
     CALLED_FILTERS,
@@ -200,6 +201,7 @@ def reset_page_for_query_change(state: MutableMapping[str, Any]) -> None:
     state["customer_editor_generation"] = int(
         state.get("customer_editor_generation") or 0
     ) + 1
+    clear_successful_updates(state)
 
 
 def begin_called_update(
@@ -214,7 +216,10 @@ def begin_called_update(
     """
     if editor_is_locked(state):
         return "busy"
-    normalized = _normalize_edited_rows(edited_rows)
+    normalized = _edits_that_change_called(
+        _normalize_edited_rows(edited_rows),
+        page_rows,
+    )
     if not normalized:
         return "ignored"
     if len(normalized) != 1:
@@ -247,6 +252,62 @@ def begin_called_update(
     return "queued"
 
 
+UPDATE_STATUS_TEXT = "Updating…"
+UPDATED_STATUS_TEXT = "Updated ✓"
+
+
+def clear_successful_updates(state: MutableMapping[str, Any]) -> None:
+    """Drop session success markers. Does not write to the database."""
+    state["customer_updated_ids"] = set()
+
+
+def change_directory_page(state: MutableMapping[str, Any], page_index: int) -> None:
+    """Move to another page and drop success markers from the previous page."""
+    if editor_is_locked(state):
+        return
+    state["customer_page_index"] = int(page_index)
+    state["customer_editor_generation"] = int(
+        state.get("customer_editor_generation") or 0
+    ) + 1
+    clear_successful_updates(state)
+
+
+def refresh_directory(state: MutableMapping[str, Any]) -> None:
+    """Reload the current page. Success markers belong to the old view."""
+    if editor_is_locked(state):
+        return
+    state["customer_editor_generation"] = int(
+        state.get("customer_editor_generation") or 0
+    ) + 1
+    state["customer_cache_generation"] = int(
+        state.get("customer_cache_generation") or 0
+    ) + 1
+    clear_successful_updates(state)
+
+
+def apply_update_status(
+    rows: list[Mapping[str, Any]],
+    pending: Mapping[str, Any] | None,
+    updated_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Mark the in-flight customer and every successful update still in session."""
+    pending_id = (pending or {}).get("customer_id")
+    succeeded = set(updated_ids or ())
+    marked: list[dict[str, Any]] = []
+    for raw in rows:
+        row = dict(raw)
+        customer_id = row.get("customer_id")
+        row.pop("status", None)
+        if pending_id and customer_id == pending_id:
+            row["status"] = UPDATE_STATUS_TEXT
+        elif customer_id in succeeded:
+            row["status"] = UPDATED_STATUS_TEXT
+        else:
+            row["status"] = ""
+        marked.append(row)
+    return marked
+
+
 def locked_display_rows(state: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Page snapshot with the pending Called value shown on the edited row."""
     pending = state.get("customer_pending") or {}
@@ -272,7 +333,11 @@ def finish_update_success(
     confirmed = dict(state.get("customer_confirmed") or {})
     confirmed[record.customer_id] = visible_payload(record)
     state["customer_confirmed"] = confirmed
-    _clear_update(state)
+    updated = set(state.get("customer_updated_ids") or ())
+    updated.add(record.customer_id)
+    state["customer_updated_ids"] = updated
+    # Keep the editor key stable so the grid scroll position survives the write.
+    _clear_update(state, reset_editor=False)
     state["customer_cache_generation"] = int(
         state.get("customer_cache_generation") or 0
     ) + 1
@@ -280,16 +345,132 @@ def finish_update_success(
 
 def finish_update_failure(state: MutableMapping[str, Any], message: str) -> None:
     state["customer_error"] = message
-    _clear_update(state)
+    _clear_update(state, reset_editor=True)
 
 
-def _clear_update(state: MutableMapping[str, Any]) -> None:
+def conflict_already_has_called(exc: BaseException, requested_called: bool) -> bool:
+    """True when the row already holds the Called value this update wanted.
+
+    A second write of the same click loses the Delta race after the first
+    commit. That is not a conflicting edit, and the checkbox must stay.
+    """
+    if type(exc).__name__ != "CustomerConcurrencyConflictError":
+        return False
+    return called_equal(getattr(exc, "actual_called", None), requested_called)
+
+
+@dataclass
+class _SharedUpdate:
+    event: threading.Event
+    waiters: int = 0
+    done: bool = False
+    value: Any = None
+    error: BaseException | None = None
+
+
+_shared_updates: dict[tuple[Any, ...], _SharedUpdate] = {}
+_shared_update_guard = threading.Lock()
+
+
+@dataclass
+class SharedUpdateResult:
+    value: Any = None
+    error: BaseException | None = None
+
+
+def run_shared_update(
+    key: tuple[Any, ...],
+    operation: Callable[[], Any],
+) -> SharedUpdateResult:
+    """Run one identical Called update even if two sessions start it together.
+
+    The waiting caller receives the leader's result and does not merge again.
+    """
+    with _shared_update_guard:
+        shared = _shared_updates.get(key)
+        if shared is None or shared.done:
+            shared = _SharedUpdate(event=threading.Event())
+            _shared_updates[key] = shared
+            leader = True
+        else:
+            shared.waiters += 1
+            leader = False
+    if not leader:
+        shared.event.wait()
+        result = SharedUpdateResult(value=shared.value, error=shared.error)
+        _release_shared_update(key, shared, is_waiter=True)
+        return result
+    try:
+        shared.value = operation()
+    except Exception as exc:
+        shared.error = exc
+    finally:
+        shared.done = True
+        shared.event.set()
+        _release_shared_update(key, shared, is_waiter=False)
+    return SharedUpdateResult(value=shared.value, error=shared.error)
+
+
+def _release_shared_update(
+    key: tuple[Any, ...],
+    shared: _SharedUpdate,
+    *,
+    is_waiter: bool,
+) -> None:
+    with _shared_update_guard:
+        if is_waiter and shared.waiters > 0:
+            shared.waiters -= 1
+        if (
+            shared.done
+            and shared.waiters == 0
+            and _shared_updates.get(key) is shared
+        ):
+            _shared_updates.pop(key, None)
+
+
+def _clear_update(state: MutableMapping[str, Any], *, reset_editor: bool) -> None:
     state["customer_update_phase"] = None
     state["customer_pending"] = None
     state["customer_locked_rows"] = None
-    state["customer_editor_generation"] = int(
-        state.get("customer_editor_generation") or 0
-    ) + 1
+    if reset_editor:
+        state["customer_editor_generation"] = int(
+            state.get("customer_editor_generation") or 0
+        ) + 1
+
+
+def _edits_that_change_called(
+    edited_rows: Mapping[int, Mapping[str, Any]],
+    page_rows: list[Mapping[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    """Drop Called edits that already match the checkbox on screen.
+
+    A finished update leaves that edit in the data editor. Keeping the same
+    editor key preserves scroll position, so the next click must not be
+    treated as a second simultaneous edit.
+    """
+    effective: dict[int, dict[str, Any]] = {}
+    for position, changes in edited_rows.items():
+        if not _called_edit_matches_display(changes, position, page_rows):
+            effective[position] = dict(changes)
+    return effective
+
+
+def _called_edit_matches_display(
+    changes: Mapping[str, Any],
+    position: int,
+    page_rows: list[Mapping[str, Any]],
+) -> bool:
+    if set(changes) != {"called"}:
+        return False
+    if position < 0 or position >= len(page_rows):
+        return False
+    requested = normalize_called(changes.get("called"))
+    if not isinstance(requested, bool):
+        return False
+    shown = normalize_called(record_from_mapping(page_rows[position]).called)
+    if shown is None:
+        shown = False
+    return requested is shown
 
 
 def _reject_batch(state: MutableMapping[str, Any]) -> None:

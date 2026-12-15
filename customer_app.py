@@ -26,14 +26,19 @@ from config.settings import (
 from services.auth import AuthError, TokenAudience, get_authenticator
 from services.customer_directory_ui import (
     apply_customer_overlay,
+    apply_update_status,
     begin_called_update,
+    change_directory_page,
+    conflict_already_has_called,
     editor_is_locked,
     finish_update_failure,
     finish_update_success,
     locked_display_rows,
     mark_update_painted,
     record_from_mapping,
+    refresh_directory,
     reset_page_for_query_change,
+    run_shared_update,
 )
 from services.customer_errors import (
     CustomerConcurrencyConflictError,
@@ -43,6 +48,7 @@ from services.customer_models import (
     CALLED_FILTERS,
     CUSTOMER_VISIBLE_FIELDS,
     DEFAULT_CUSTOMER_PAGE_SIZE,
+    normalize_called,
 )
 from services.customer_service import CustomerService
 from services.employee_hub_ui import (
@@ -85,6 +91,8 @@ _PAGE_CSS = """
 """
 
 _EDITOR_HEIGHT = 640
+_EDITOR_COLUMNS = [*CUSTOMER_VISIBLE_FIELDS, "status"]
+_LOCKED_COLUMNS = ["customer_id", "customer_name", "city", "segment", "status"]
 
 
 def _init_session() -> None:
@@ -97,6 +105,7 @@ def _init_session() -> None:
         "customer_pending": None,
         "customer_locked_rows": None,
         "customer_confirmed": {},
+        "customer_updated_ids": set(),
         "customer_editor_generation": 0,
         "customer_cache_generation": 0,
         "customer_error": None,
@@ -195,9 +204,10 @@ def _editor_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
                 "city": row.get("city") or "",
                 "segment": row.get("segment") or "",
                 "called": False if called is None else bool(called),
+                "status": row.get("status") or "",
             }
         )
-    return pd.DataFrame(data, columns=list(CUSTOMER_VISIBLE_FIELDS))
+    return pd.DataFrame(data, columns=_EDITOR_COLUMNS)
 
 
 def _column_config() -> dict[str, Any]:
@@ -207,22 +217,26 @@ def _column_config() -> dict[str, Any]:
         "city": st.column_config.TextColumn("City", disabled=True),
         "segment": st.column_config.TextColumn("Segment", disabled=True),
         "called": st.column_config.CheckboxColumn("Called"),
+        "status": st.column_config.TextColumn("Status", disabled=True),
     }
 
 
-def _render_editor(frame: pd.DataFrame, *, disabled: bool) -> None:
+def _render_editor(frame: pd.DataFrame, *, lock_called: bool = False) -> None:
     generation = int(st.session_state.customer_editor_generation or 0)
     key = f"customer_editor_{generation}"
     st.session_state.customer_editor_key = key
+    disabled = list(_LOCKED_COLUMNS)
+    if lock_called:
+        disabled.append("called")
     st.data_editor(
         frame,
         hide_index=True,
         num_rows="fixed",
-        disabled=True if disabled else list(CUSTOMER_VISIBLE_FIELDS[:-1]),
+        disabled=disabled,
         column_config=_column_config(),
-        column_order=list(CUSTOMER_VISIBLE_FIELDS),
+        column_order=_EDITOR_COLUMNS,
         key=key,
-        on_change=None if disabled else _on_called_edit,
+        on_change=_on_called_edit,
         height=_EDITOR_HEIGHT,
         width="stretch",
     )
@@ -283,13 +297,12 @@ def _load_view(service: CustomerService):
 
 
 def _render_filters(*, disabled: bool) -> None:
-    search_col, filter_col = st.columns([3, 2])
+    search_col, filter_col, refresh_col = st.columns([3, 2, 1])
     with search_col:
         st.text_input(
             "Search",
             key="customer_search",
             placeholder="Name or customer ID",
-            label_visibility="collapsed",
             on_change=_on_search_or_filter,
             disabled=disabled,
         )
@@ -302,6 +315,16 @@ def _render_filters(*, disabled: bool) -> None:
             on_change=_on_search_or_filter,
             disabled=disabled,
         )
+    with refresh_col:
+        st.write("")
+        if st.button(
+            "Refresh",
+            key="customer_refresh",
+            disabled=disabled,
+            use_container_width=True,
+        ):
+            refresh_directory(st.session_state)
+            st.rerun()
 
 
 def _render_pager(view, *, disabled: bool) -> None:
@@ -316,10 +339,7 @@ def _render_pager(view, *, disabled: bool) -> None:
             disabled=disabled or view.page_index <= 0 or view.total == 0,
             use_container_width=True,
         ):
-            st.session_state.customer_page_index = view.page_index - 1
-            st.session_state.customer_editor_generation = (
-                int(st.session_state.customer_editor_generation or 0) + 1
-            )
+            change_directory_page(st.session_state, view.page_index - 1)
             st.rerun()
     with following:
         at_end = view.page_index >= view.page_count - 1
@@ -328,10 +348,7 @@ def _render_pager(view, *, disabled: bool) -> None:
             disabled=disabled or at_end or view.total == 0,
             use_container_width=True,
         ):
-            st.session_state.customer_page_index = view.page_index + 1
-            st.session_state.customer_editor_generation = (
-                int(st.session_state.customer_editor_generation or 0) + 1
-            )
+            change_directory_page(st.session_state, view.page_index + 1)
             st.rerun()
 
 
@@ -357,46 +374,78 @@ def _failure_message(exc: BaseException) -> str:
 
 def _execute_pending(service: CustomerService) -> None:
     pending = st.session_state.customer_pending or {}
-    try:
-        timed = service.update_called(
-            customer_id=str(pending["customer_id"]),
+    customer_id = str(pending["customer_id"])
+    requested = bool(pending["called"])
+    # One click can reach this twice, from two open browser sessions. The
+    # second merge must not race the first.
+    outcome = run_shared_update(
+        (customer_id, normalize_called(pending.get("expected_called")), requested),
+        lambda: service.update_called(
+            customer_id=customer_id,
             expected_called=pending.get("expected_called"),
-            called=bool(pending["called"]),
+            called=requested,
+        ),
+    )
+    if outcome.error is not None:
+        if conflict_already_has_called(outcome.error, requested):
+            logger.info(
+                "Customer called update already stored customer_id=%s called=%s",
+                customer_id,
+                requested,
+            )
+            _finish_called_success(pending, called=requested)
+            return
+        logger.error(
+            "Customer called update failed: %s",
+            type(outcome.error).__name__,
         )
-    except (
-        CustomerConcurrencyConflictError,
-        CustomerNotFoundError,
-        CustomerDeltaIntegrityError,
-        DeltaIntegrityError,
-        WriteStateUnknownError,
-        AuthError,
-        RepositoryError,
-        ValueError,
-    ) as exc:
-        logger.error("Customer called update failed: %s", type(exc).__name__)
-        finish_update_failure(st.session_state, _failure_message(exc))
+        finish_update_failure(st.session_state, _failure_message(outcome.error))
         st.rerun()
         return
-    confirmed = timed.value.model_dump()
-    confirmed["customer_name"] = pending.get("customer_name") or confirmed.get(
-        "customer_name"
-    )
-    confirmed["city"] = pending.get("city") or confirmed.get("city")
-    confirmed["segment"] = pending.get("segment") or confirmed.get("segment")
+    _finish_called_success(pending, record=outcome.value.value)
+
+
+def _finish_called_success(
+    pending: dict[str, Any],
+    record: Any = None,
+    *,
+    called: bool | None = None,
+) -> None:
+    if record is None:
+        confirmed = {
+            "customer_id": pending.get("customer_id"),
+            "customer_name": pending.get("customer_name"),
+            "city": pending.get("city"),
+            "segment": pending.get("segment"),
+            "called": called,
+        }
+    else:
+        confirmed = record.model_dump()
+        confirmed["customer_name"] = pending.get("customer_name") or confirmed.get(
+            "customer_name"
+        )
+        confirmed["city"] = pending.get("city") or confirmed.get("city")
+        confirmed["segment"] = pending.get("segment") or confirmed.get("segment")
     finish_update_success(st.session_state, confirmed)
     st.rerun()
 
 
 def _render_locked(service: CustomerService) -> None:
     _render_filters(disabled=True)
-    pending = st.session_state.customer_pending or {}
-    customer_id = pending.get("customer_id") or ""
-    st.caption(f"Updating customer {customer_id}…")
     if st.session_state.customer_error:
         st.error(st.session_state.customer_error)
     rows = locked_display_rows(st.session_state)
     st.session_state.customer_editor_rows = rows
-    _render_editor(_editor_frame(rows), disabled=True)
+    _render_editor(
+        _editor_frame(
+            apply_update_status(
+                rows,
+                st.session_state.get("customer_pending"),
+                st.session_state.get("customer_updated_ids"),
+            )
+        ),
+        lock_called=True,
+    )
     page_index = int(st.session_state.customer_page_index or 0)
     st.caption(f"Page {page_index + 1}")
     previous, _spacer, following = st.columns([1, 3, 1])
@@ -443,7 +492,15 @@ def render_customer_directory(service: CustomerService) -> None:
 
     rows = [row.model_dump() for row in view.rows]
     st.session_state.customer_editor_rows = rows
-    _render_editor(_editor_frame(rows), disabled=False)
+    _render_editor(
+        _editor_frame(
+            apply_update_status(
+                rows,
+                None,
+                st.session_state.get("customer_updated_ids"),
+            )
+        )
+    )
     _render_pager(view, disabled=False)
 
 

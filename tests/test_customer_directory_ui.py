@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import threading
+
 from services.customer_directory_ui import (
+    UPDATED_STATUS_TEXT,
+    UPDATE_STATUS_TEXT,
     apply_customer_overlay,
+    apply_update_status,
     begin_called_update,
+    change_directory_page,
+    conflict_already_has_called,
     finish_update_failure,
     finish_update_success,
     locked_display_rows,
+    refresh_directory,
     reset_page_for_query_change,
+    run_shared_update,
+    _shared_update_guard,
+    _shared_updates,
 )
+from services.customer_errors import CustomerConcurrencyConflictError
 from services.customer_models import CUSTOMER_VISIBLE_FIELDS, CustomerRecord
 
 
@@ -190,6 +202,275 @@ def test_queue_then_success_and_failure():
     assert state["customer_update_phase"] is None
     assert state["customer_cache_generation"] == 3
     assert state["customer_confirmed"]["C100001"]["called"] is True
+
+
+def test_update_status_marks_only_the_pending_customer():
+    page = [
+        _row("C100001", False).model_dump(),
+        _row("C100002", False, name="Bea").model_dump(),
+        _row("C100003", True, name="Cara").model_dump(),
+    ]
+    pending = {"customer_id": "C100002", "called": True}
+    marked = apply_update_status(page, pending)
+    assert [row["status"] for row in marked] == ["", UPDATE_STATUS_TEXT, ""]
+    assert marked[1]["called"] is False
+    assert marked[1]["customer_name"] == "Bea"
+    assert marked[2]["called"] is True
+    assert "status" not in page[1]
+
+
+def test_success_clears_pending_status_and_shows_confirmed_called():
+    state = {
+        "customer_update_phase": None,
+        "customer_editor_generation": 1,
+        "customer_cache_generation": 0,
+        "customer_confirmed": {},
+        "customer_error": None,
+    }
+    page = [
+        _row("C100001", False).model_dump(),
+        _row("C100002", False, name="Bea").model_dump(),
+    ]
+    begin_called_update(state, edited_rows={1: {"called": True}}, page_rows=page)
+    shown = apply_update_status(locked_display_rows(state), state["customer_pending"])
+    assert [row["status"] for row in shown] == ["", UPDATE_STATUS_TEXT]
+    assert shown[1]["called"] is True
+    assert shown[0]["called"] is False
+
+    finish_update_success(state, _row("C100002", True, name="Bea").model_dump())
+    cleared = apply_update_status(
+        [state["customer_confirmed"]["C100002"]],
+        state["customer_pending"],
+    )
+    assert cleared[0]["status"] == ""
+    assert cleared[0]["called"] is True
+    assert state["customer_pending"] is None
+    assert state["customer_editor_generation"] == 1
+
+
+def test_completed_edit_does_not_block_the_next_customer():
+    state = {
+        "customer_update_phase": None,
+        "customer_editor_generation": 1,
+        "customer_cache_generation": 0,
+        "customer_confirmed": {},
+        "customer_error": None,
+    }
+    page = [
+        _row("C100001", True, name="Ada").model_dump(),
+        _row("C100002", False, name="Bea").model_dump(),
+    ]
+    outcome = begin_called_update(
+        state,
+        edited_rows={0: {"called": True}, 1: {"called": True}},
+        page_rows=page,
+    )
+    assert outcome == "queued"
+    assert state["customer_pending"]["customer_id"] == "C100002"
+    assert state["customer_editor_generation"] == 1
+
+
+def test_failure_clears_status_and_restores_original_called():
+    state = {
+        "customer_update_phase": None,
+        "customer_editor_generation": 4,
+        "customer_cache_generation": 0,
+        "customer_confirmed": {},
+        "customer_error": None,
+    }
+    page = [
+        _row("C100001", False, name="Ada").model_dump(),
+        _row("C100002", True, name="Bea").model_dump(),
+    ]
+    begin_called_update(state, edited_rows={0: {"called": True}}, page_rows=page)
+    finish_update_failure(state, "conflict")
+    restored = apply_update_status(page, state["customer_pending"])
+    assert [row["status"] for row in restored] == ["", ""]
+    assert restored[0]["called"] is False
+    assert restored[1]["called"] is True
+    assert state["customer_error"] == "conflict"
+    assert state["customer_update_phase"] is None
+    assert state["customer_editor_generation"] == 5
+    assert state["customer_cache_generation"] == 0
+
+
+def _session() -> dict:
+    return {
+        "customer_update_phase": None,
+        "customer_editor_generation": 0,
+        "customer_cache_generation": 0,
+        "customer_confirmed": {},
+        "customer_updated_ids": set(),
+        "customer_error": None,
+        "customer_page_index": 0,
+    }
+
+
+def test_successful_updates_accumulate_until_the_view_changes():
+    state = _session()
+    page = [
+        _row("C100001", False, name="Ada").model_dump(),
+        _row("C100002", False, name="Bea").model_dump(),
+        _row("C100003", False, name="Cara").model_dump(),
+    ]
+    begin_called_update(state, edited_rows={0: {"called": True}}, page_rows=page)
+    finish_update_success(state, _row("C100001", True, name="Ada").model_dump())
+    page[0]["called"] = True
+    begin_called_update(state, edited_rows={1: {"called": True}}, page_rows=page)
+    in_flight = apply_update_status(
+        locked_display_rows(state),
+        state["customer_pending"],
+        state["customer_updated_ids"],
+    )
+    assert [row["status"] for row in in_flight] == [
+        UPDATED_STATUS_TEXT,
+        UPDATE_STATUS_TEXT,
+        "",
+    ]
+    finish_update_success(state, _row("C100002", True, name="Bea").model_dump())
+    page[1]["called"] = True
+    shown = apply_update_status(page, None, state["customer_updated_ids"])
+    assert [row["status"] for row in shown] == [
+        UPDATED_STATUS_TEXT,
+        UPDATED_STATUS_TEXT,
+        "",
+    ]
+    assert state["customer_updated_ids"] == {"C100001", "C100002"}
+
+    reset_page_for_query_change(state)
+    assert state["customer_updated_ids"] == set()
+    assert apply_update_status(page, None, state["customer_updated_ids"])[0]["status"] == ""
+
+
+def test_page_change_and_refresh_clear_successful_updates():
+    state = _session()
+    state["customer_updated_ids"] = {"C100001", "C100002"}
+    state["customer_page_index"] = 1
+    change_directory_page(state, 2)
+    assert state["customer_page_index"] == 2
+    assert state["customer_updated_ids"] == set()
+
+    state["customer_updated_ids"] = {"C100003"}
+    state["customer_cache_generation"] = 4
+    refresh_directory(state)
+    assert state["customer_updated_ids"] == set()
+    assert state["customer_page_index"] == 2
+    assert state["customer_cache_generation"] == 5
+
+
+def test_failed_update_does_not_join_successful_ids():
+    state = _session()
+    state["customer_updated_ids"] = {"C100002"}
+    page = [
+        _row("C100001", False, name="Ada").model_dump(),
+        _row("C100002", True, name="Bea").model_dump(),
+    ]
+    begin_called_update(state, edited_rows={0: {"called": True}}, page_rows=page)
+    finish_update_failure(state, "conflict")
+    shown = apply_update_status(page, None, state["customer_updated_ids"])
+    assert shown[0]["status"] == ""
+    assert shown[0]["called"] is False
+    assert shown[1]["status"] == UPDATED_STATUS_TEXT
+    assert state["customer_updated_ids"] == {"C100002"}
+
+
+def test_duplicate_called_update_runs_once():
+    calls = {"count": 0}
+    started = threading.Event()
+    release = threading.Event()
+    key = ("C100011", False, True)
+
+    def write():
+        calls["count"] += 1
+        started.set()
+        assert release.wait(timeout=5)
+        return "stored"
+
+    boxes: list[dict] = [{}, {}]
+
+    def worker(box: dict) -> None:
+        box["result"] = run_shared_update(key, write)
+
+    first = threading.Thread(target=worker, args=(boxes[0],))
+    second = threading.Thread(target=worker, args=(boxes[1],))
+    first.start()
+    assert started.wait(timeout=5)
+    second.start()
+    joined = False
+    for _ in range(100):
+        with _shared_update_guard:
+            shared = _shared_updates.get(key)
+            joined = shared is not None and shared.waiters == 1
+        if joined:
+            break
+        threading.Event().wait(0.02)
+    assert joined
+    release.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert calls["count"] == 1
+    assert boxes[0]["result"].value == "stored"
+    assert boxes[1]["result"].value == "stored"
+    assert boxes[0]["result"].error is None
+    assert boxes[1]["result"].error is None
+
+
+def test_duplicate_called_update_shares_one_failure():
+    calls = {"count": 0}
+    started = threading.Event()
+    release = threading.Event()
+    key = ("C100012", False, True)
+
+    def write():
+        calls["count"] += 1
+        started.set()
+        assert release.wait(timeout=5)
+        raise CustomerConcurrencyConflictError(
+            "C100012",
+            expected_called=False,
+            actual_called=False,
+        )
+
+    boxes: list[dict] = [{}, {}]
+
+    def worker(box: dict) -> None:
+        box["result"] = run_shared_update(key, write)
+
+    first = threading.Thread(target=worker, args=(boxes[0],))
+    second = threading.Thread(target=worker, args=(boxes[1],))
+    first.start()
+    assert started.wait(timeout=5)
+    second.start()
+    joined = False
+    for _ in range(100):
+        with _shared_update_guard:
+            shared = _shared_updates.get(key)
+            joined = shared is not None and shared.waiters == 1
+        if joined:
+            break
+        threading.Event().wait(0.02)
+    assert joined
+    release.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert calls["count"] == 1
+    assert boxes[0]["result"].error is boxes[1]["result"].error
+    assert isinstance(boxes[0]["result"].error, CustomerConcurrencyConflictError)
+
+
+def test_conflict_with_the_requested_value_is_already_applied():
+    stored = CustomerConcurrencyConflictError(
+        "C100011",
+        expected_called=False,
+        actual_called=True,
+    )
+    assert conflict_already_has_called(stored, True) is True
+    other = CustomerConcurrencyConflictError(
+        "C100011",
+        expected_called=False,
+        actual_called=False,
+    )
+    assert conflict_already_has_called(other, True) is False
 
 
 def test_search_change_resets_page_unless_locked():
