@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     fabric_sql_database: Optional[str] = Field(default=None, alias="FABRIC_SQL_DATABASE")
     fabric_schema: str = Field(default="dbo", alias="FABRIC_SCHEMA")
     fabric_employees_table: str = Field(default="employees", alias="FABRIC_EMPLOYEES_TABLE")
+    fabric_customers_table: str = Field(
+        default="customers_poc", alias="FABRIC_CUSTOMERS_TABLE"
+    )
     fabric_notebook_id: Optional[str] = Field(default=None, alias="FABRIC_NOTEBOOK_ID")
 
     # Write path feature flag — default keeps production notebook behavior.
@@ -146,9 +149,12 @@ class Settings(BaseSettings):
     @property
     def employees_qualified_name(self) -> str:
         """Return schema-qualified table name for SQL (quoted identifiers)."""
-        schema = self.fabric_schema.replace("]", "]]")
-        table = self.fabric_employees_table.replace("]", "]]")
-        return f"[{schema}].[{table}]"
+        return _qualified_table(self.fabric_schema, self.fabric_employees_table)
+
+    @property
+    def customers_qualified_name(self) -> str:
+        """Return schema-qualified customer table name for SQL."""
+        return _qualified_table(self.fabric_schema, self.fabric_customers_table)
 
     def require_sql_config(self) -> None:
         """Raise if SQL read configuration is incomplete."""
@@ -185,6 +191,13 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Missing required write configuration: " + ", ".join(missing)
             )
+
+
+def _qualified_table(schema: str, table: str) -> str:
+    """Quote a schema and table for T-SQL, escaping closing brackets."""
+    safe_schema = schema.replace("]", "]]")
+    safe_table = table.replace("]", "]]")
+    return f"[{safe_schema}].[{safe_table}]"
 
 
 @lru_cache(maxsize=1)

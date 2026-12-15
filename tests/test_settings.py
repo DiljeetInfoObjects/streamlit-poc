@@ -23,6 +23,8 @@ def test_defaults():
     assert s.sqlite_db_path == "data/employees.db"
     assert s.fabric_schema == "dbo"
     assert s.fabric_employees_table == "employees"
+    assert s.fabric_customers_table == "customers_poc"
+    assert s.customers_qualified_name == "[dbo].[customers_poc]"
     assert s.fabric_write_mode == FabricWriteMode.NOTEBOOK
     assert s.directory_cache_ttl_seconds == 60
     assert "api.fabric.microsoft.com" in s.fabric_api_scope

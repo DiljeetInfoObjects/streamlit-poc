@@ -27,6 +27,11 @@ from typing import Any, Callable, Mapping, Optional, Protocol
 import pyarrow as pa
 
 from config.settings import Settings, get_settings
+from services.customer_errors import (
+    CustomerConcurrencyConflictError,
+    CustomerNotFoundError,
+)
+from services.customer_models import CustomerRecord, called_equal, normalize_called
 from services.employee_models import EmployeeCreate, EmployeeRecord, EmployeeUpdate
 from services.logging_config import get_logger
 from services.repositories.base import (
@@ -78,6 +83,29 @@ class DeltaIntegrityError(FabricDeltaWriteError):
         super().__init__(
             f"Delta commit succeeded during {operation} for employee_id={employee_id} "
             f"but affected_rows={affected_rows}. employee_id must identify one row. "
+            "This is a data integrity violation, not a failed write."
+        )
+
+
+class CustomerDeltaIntegrityError(FabricDeltaWriteError):
+    """A customer merge committed and updated more than one row.
+
+    The commit is already durable. ``customer_id`` must identify one row.
+    """
+
+    def __init__(
+        self,
+        *,
+        operation: str,
+        customer_id: str,
+        affected_rows: int,
+    ) -> None:
+        self.operation = operation
+        self.customer_id = customer_id
+        self.affected_rows = affected_rows
+        super().__init__(
+            f"Delta commit succeeded during {operation} for customer_id={customer_id} "
+            f"but affected_rows={affected_rows}. customer_id must identify one row. "
             "This is a data integrity violation, not a failed write."
         )
 
@@ -314,6 +342,15 @@ class FabricDeltaWriteService:
             lakehouse_id=lh,
             schema=self._settings.fabric_schema or "dbo",
             table=self._settings.fabric_employees_table or "employees",
+        )
+
+    def customers_uri(self) -> str:
+        ws, lh = self.require_onelake_config()
+        return build_table_uri(
+            workspace_id=ws,
+            lakehouse_id=lh,
+            schema=self._settings.fabric_schema or "dbo",
+            table=self._settings.fabric_customers_table or "customers_poc",
         )
 
     def create_keys_uri(self) -> str:
@@ -578,6 +615,7 @@ class FabricDeltaWriteService:
         when_matched_update_all: bool = False,
         when_not_matched_insert_all: bool = False,
         matched_predicate: Optional[str] = None,
+        matched_updates: Optional[Mapping[str, str]] = None,
         operation: str,
         table_label: str,
     ) -> dict[str, Any]:
@@ -589,7 +627,13 @@ class FabricDeltaWriteService:
                 source_alias="s",
                 target_alias="t",
             )
-            if when_matched_update_all:
+            if matched_updates is not None and when_matched_update_all:
+                raise FabricDeltaWriteError(
+                    "matched_updates and when_matched_update_all are mutually exclusive"
+                )
+            if matched_updates is not None:
+                merger = merger.when_matched_update(updates=dict(matched_updates))
+            elif when_matched_update_all:
                 merger = merger.when_matched_update_all(predicate=matched_predicate)
             if when_not_matched_insert_all:
                 merger = merger.when_not_matched_insert_all()
@@ -1025,3 +1069,229 @@ class FabricDeltaWriteService:
             f"{committed_version} read_version={record.version} "
             f"employee_id={record.employee_id}. Outcome uncertain."
         )
+
+    def get_customer(self, customer_id: str) -> Optional[CustomerRecord]:
+        """Latest visible customer fields. Does not write."""
+        customer_id = _require_customer_id(customer_id)
+        table = self._open_table(self.customers_uri(), purpose="get_customer")
+        self._refresh_snapshot(
+            table, purpose="get_customer", table_label="customers_poc"
+        )
+        rows = self._read_customer_rows(
+            table,
+            customer_id,
+            purpose="get_customer",
+            phase="read",
+        )
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise FabricDeltaWriteError(
+                f"customer_id={customer_id} matched {len(rows)} rows; "
+                "refusing to treat the read as one customer"
+            )
+        return _customer_record_from_row(rows[0])
+
+    def update_customer_called(
+        self,
+        customer_id: str,
+        *,
+        expected_called: Optional[bool],
+        called: bool,
+    ) -> CustomerRecord:
+        """Compare-and-swap ``called`` only.
+
+        delta-rs 1.7.0 does not reapply a losing MERGE. The loser raises
+        CommitFailedError (``a concurrent transaction added new data``) and
+        this method does not retry that commit. A retry could observe a
+        different ``called`` value and must be a new user action.
+        """
+        customer_id = _require_customer_id(customer_id)
+        if not isinstance(called, bool):
+            raise ValueError("called must be a boolean")
+        expected = normalize_called(expected_called)
+
+        table = self._open_table(
+            self.customers_uri(), purpose="update_customer_called"
+        )
+        current = self._require_customer_for_called_update(
+            table,
+            customer_id,
+            expected,
+            purpose="update_customer_read",
+        )
+        if called_equal(current.called, called):
+            return current
+
+        current = self._require_customer_for_called_update(
+            table,
+            customer_id,
+            expected,
+            purpose="update_customer_merge",
+        )
+        if called_equal(current.called, called):
+            return current
+
+        source = pa.table(
+            {
+                "customer_id": pa.array([customer_id], type=pa.string()),
+                "called": pa.array([called], type=pa.bool_()),
+            }
+        )
+        if set(source.column_names) != {"customer_id", "called"}:
+            raise FabricDeltaWriteError(
+                "customer merge source must contain only customer_id and called"
+            )
+        metrics = self._execute_merge(
+            table,
+            source=source,
+            predicate=_customer_called_predicate(expected),
+            matched_updates={"called": "s.called"},
+            operation="update_customer_called",
+            table_label="customers_poc",
+        )
+        updated_rows = _merge_metric_count(
+            metrics,
+            "num_target_rows_updated",
+            operation="update_customer_called",
+        )
+        logger.info(
+            "Delta customer called merge finished customer_id=%s "
+            "expected_called=%s new_called=%s num_target_rows_updated=%s",
+            customer_id,
+            expected,
+            called,
+            updated_rows,
+        )
+        if updated_rows > 1:
+            raise CustomerDeltaIntegrityError(
+                operation="update_customer_called",
+                customer_id=customer_id,
+                affected_rows=updated_rows,
+            )
+
+        matches = self._read_customer_rows(
+            table,
+            customer_id,
+            purpose="update_customer_readback",
+            phase="readback",
+        )
+        if updated_rows == 0:
+            if not matches:
+                raise CustomerNotFoundError(customer_id)
+            if len(matches) != 1:
+                raise DeltaCommitUncertainError(
+                    f"update_customer_called read-back found {len(matches)} rows "
+                    f"for customer_id={customer_id} after updating 0 rows; "
+                    "outcome uncertain"
+                )
+            raise CustomerConcurrencyConflictError(
+                customer_id,
+                expected_called=expected,
+                actual_called=normalize_called(matches[0].get("called")),
+            )
+        if len(matches) != 1:
+            raise DeltaCommitUncertainError(
+                f"update_customer_called read-back found {len(matches)} rows "
+                f"for customer_id={customer_id} after a one-row merge; "
+                "outcome uncertain"
+            )
+        confirmed = _customer_record_from_row(matches[0])
+        if not called_equal(confirmed.called, called):
+            raise DeltaCommitUncertainError(
+                f"update_customer_called read-back called={confirmed.called!r} "
+                f"does not match written called={called!r} for "
+                f"customer_id={customer_id}. Outcome uncertain."
+            )
+        logger.info(
+            "Delta customer called read-back confirmed customer_id=%s called=%s",
+            customer_id,
+            confirmed.called,
+        )
+        return confirmed
+
+    def _require_customer_for_called_update(
+        self,
+        table: _DeltaTableLike,
+        customer_id: str,
+        expected_called: Optional[bool],
+        *,
+        purpose: str,
+    ) -> CustomerRecord:
+        self._refresh_snapshot(
+            table, purpose=purpose, table_label="customers_poc"
+        )
+        rows = self._read_customer_rows(
+            table,
+            customer_id,
+            purpose=purpose,
+            phase="read",
+        )
+        if not rows:
+            raise CustomerNotFoundError(customer_id)
+        if len(rows) != 1:
+            raise FabricDeltaWriteError(
+                f"customer_id={customer_id} matched {len(rows)} rows; "
+                "refusing to update called"
+            )
+        current = _customer_record_from_row(rows[0])
+        if not called_equal(current.called, expected_called):
+            raise CustomerConcurrencyConflictError(
+                customer_id,
+                expected_called=expected_called,
+                actual_called=current.called,
+            )
+        return current
+
+    def _read_customer_rows(
+        self,
+        table: _DeltaTableLike,
+        customer_id: str,
+        *,
+        purpose: str,
+        phase: str,
+    ) -> list[dict[str, Any]]:
+        started = time.perf_counter()
+        try:
+            # datafusion: after a MERGE, the pyarrow engine cannot filter
+            # string columns written as string_view (ArrowNotImplementedError).
+            # That would turn a committed called update into a failed read-back.
+            arrow = table.to_pyarrow_table(
+                filters=[("customer_id", "=", customer_id)],
+                engine="datafusion",
+            )
+        finally:
+            self._log_delta_timing(
+                phase=phase,
+                table="customers_poc",
+                purpose=purpose,
+                started=started,
+            )
+        if arrow is None or arrow.num_rows == 0:
+            return []
+        return arrow.to_pylist()
+
+
+def _require_customer_id(customer_id: str) -> str:
+    cleaned = (customer_id or "").strip()
+    if not cleaned:
+        raise ValueError("customer_id is required")
+    return cleaned
+
+
+def _customer_called_predicate(expected_called: Optional[bool]) -> str:
+    """Null-safe predicate. Literals are chosen from a bool, never from text."""
+    if expected_called is None:
+        return "t.customer_id = s.customer_id AND t.called IS NULL"
+    literal = "true" if expected_called else "false"
+    return f"t.customer_id = s.customer_id AND t.called = {literal}"
+
+
+def _customer_record_from_row(row: Mapping[str, Any]) -> CustomerRecord:
+    return CustomerRecord(
+        customer_id=str(row["customer_id"]),
+        customer_name=row.get("customer_name"),
+        city=row.get("city"),
+        segment=row.get("segment"),
+        called=row.get("called"),
+    )

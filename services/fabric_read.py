@@ -375,3 +375,87 @@ class FabricReadService:
         if df.empty:
             return None
         return df.iloc[0]
+
+    def list_customers_page(
+        self,
+        *,
+        search: Optional[str] = None,
+        called_filter: str = "All",
+        page_index: int = 0,
+        page_size: int = 100,
+    ) -> tuple[pd.DataFrame, int]:
+        """Return one customer page and the matching total.
+
+        Selects only customer_id, customer_name, city, segment, and called.
+        """
+        if page_index < 0:
+            raise ValueError("page_index must be >= 0")
+        if page_size < 1:
+            raise ValueError("page_size must be >= 1")
+        from services.customer_query import customer_page_sql
+
+        table = self._settings.customers_qualified_name
+        count_sql, page_sql, params = customer_page_sql(
+            table,
+            search=search,
+            called_filter=called_filter,
+            dialect="tsql",
+        )
+        offset = page_index * page_size
+        logger.info(
+            "Querying customers (search=%s called_filter=%s page_index=%s page_size=%s)",
+            bool(search and search.strip()),
+            called_filter,
+            page_index,
+            page_size,
+        )
+        try:
+            with self.open_connection() as conn:
+                count_df = self._execute_query_to_dataframe(conn, count_sql, params or None)
+                page_df = self._execute_query_to_dataframe(
+                    conn,
+                    page_sql,
+                    [*params, offset, page_size],
+                )
+        except (FabricReadError, AuthError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Customer query failed: %s", type(exc).__name__)
+            raise FabricReadError(f"Failed to read customers: {exc}") from exc
+        total = int(count_df.iloc[0, 0]) if not count_df.empty else 0
+        logger.info(
+            "Fetched customer page row_count=%s total=%s",
+            len(page_df),
+            total,
+        )
+        return page_df, total
+
+    def customer_called_by_ids(
+        self,
+        customer_ids: list[str],
+    ) -> dict[str, Any]:
+        """Return ``called`` for specific ids. Empty input does not query."""
+        ids = [str(value).strip() for value in customer_ids if str(value).strip()]
+        if not ids:
+            return {}
+        table = self._settings.customers_qualified_name
+        found: dict[str, Any] = {}
+        try:
+            with self.open_connection() as conn:
+                for start in range(0, len(ids), 200):
+                    chunk = ids[start : start + 200]
+                    marks = ", ".join("?" for _ in chunk)
+                    sql = (
+                        f"SELECT customer_id, called FROM {table} "
+                        f"WHERE customer_id IN ({marks})"
+                    )
+                    df = self._execute_query_to_dataframe(conn, sql, chunk)
+                    for _, row in df.iterrows():
+                        found[str(row["customer_id"])] = row["called"]
+        except (FabricReadError, AuthError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise FabricReadError(
+                f"Failed to read customer called values: {exc}"
+            ) from exc
+        return found

@@ -53,6 +53,7 @@ RUN pip install --no-cache-dir "deltalake==1.7.0"
 COPY config ./config
 COPY services ./services
 COPY app.py .
+COPY customer_app.py .
 
 EXPOSE 8501
 
@@ -63,4 +64,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
 # Production default: DefaultAzureCredential / managed identity
 ENV AUTH_MODE=default
 
-CMD ["streamlit", "run", "app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+CMD ["streamlit", "run", "customer_app.py", "--server.address=0.0.0.0", "--server.port=8501"]
