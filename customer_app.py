@@ -87,6 +87,14 @@ _PAGE_CSS = """
     .block-container { padding-top: 1.5rem; padding-bottom: 2rem; max-width: 1200px; }
     h1 { letter-spacing: -0.02em; margin-bottom: 0.15rem !important; }
     .hub-subtitle { color: #5c6570; font-size: 1.05rem; margin-bottom: 1.25rem; }
+    #customer-filter-row { display: none; }
+    div[data-testid="stElementContainer"]:has(#customer-filter-row)
+        + div [data-testid="stColumn"]:nth-child(3) button {
+        height: 2.5rem;
+        min-height: 2.5rem;
+        padding-top: 0;
+        padding-bottom: 0;
+    }
 </style>
 """
 
@@ -222,17 +230,25 @@ def _column_config() -> dict[str, Any]:
 
 
 def _render_editor(frame: pd.DataFrame, *, lock_called: bool = False) -> None:
+    # The disabled list and widget key stay the same while a write runs.
+    # Adding Called to disabled rebuilds the grid and scrolls it to the top.
     generation = int(st.session_state.customer_editor_generation or 0)
     key = f"customer_editor_{generation}"
     st.session_state.customer_editor_key = key
-    disabled = list(_LOCKED_COLUMNS)
     if lock_called:
-        disabled.append("called")
+        st.markdown(
+            """
+            <style>
+            [data-testid="stDataFrame"] { pointer-events: none; }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
     st.data_editor(
         frame,
         hide_index=True,
         num_rows="fixed",
-        disabled=disabled,
+        disabled=list(_LOCKED_COLUMNS),
         column_config=_column_config(),
         column_order=_EDITOR_COLUMNS,
         key=key,
@@ -297,7 +313,10 @@ def _load_view(service: CustomerService):
 
 
 def _render_filters(*, disabled: bool) -> None:
-    search_col, filter_col, refresh_col = st.columns([3, 2, 1])
+    st.markdown('<span id="customer-filter-row"></span>', unsafe_allow_html=True)
+    search_col, filter_col, refresh_col = st.columns(
+        [3, 2, 1], vertical_alignment="bottom"
+    )
     with search_col:
         st.text_input(
             "Search",
@@ -306,7 +325,6 @@ def _render_filters(*, disabled: bool) -> None:
             on_change=_on_search_or_filter,
             disabled=disabled,
         )
-        st.caption("Search by name or customer ID")
     with filter_col:
         st.selectbox(
             "Called",
@@ -316,7 +334,6 @@ def _render_filters(*, disabled: bool) -> None:
             disabled=disabled,
         )
     with refresh_col:
-        st.write("")
         if st.button(
             "Refresh",
             key="customer_refresh",
@@ -325,6 +342,9 @@ def _render_filters(*, disabled: bool) -> None:
         ):
             refresh_directory(st.session_state)
             st.rerun()
+    hint_col, _filter_pad, _refresh_pad = st.columns([3, 2, 1])
+    with hint_col:
+        st.caption("Search by name or customer ID")
 
 
 def _render_pager(view, *, disabled: bool) -> None:
