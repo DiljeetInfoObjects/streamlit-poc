@@ -218,7 +218,7 @@ class TestAuthentication:
             delta_table_factory=factory,
         )
         with caplog.at_level(logging.INFO):
-            svc._open_table(svc.employees_uri())
+            svc._open_table(svc.employees_uri(), purpose="test")
         joined = " ".join(r.message for r in caplog.records)
         assert "super-secret" not in joined
         assert "azure_storage_token" in joined  # key name only via sorted keys list
@@ -661,3 +661,282 @@ class TestCommitReliability:
         )
         with pytest.raises(FabricDeltaWriteError, match="FABRIC_LAKEHOUSE_ID"):
             svc.employees_uri()
+
+
+def _leaf(uri: str) -> str:
+    return uri.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _service(factory) -> FabricDeltaWriteService:
+    return FabricDeltaWriteService(
+        _settings(),
+        token_provider=lambda: "tok",
+        delta_table_factory=factory,
+    )
+
+
+def _create_payload() -> EmployeeCreate:
+    return EmployeeCreate(
+        employee_id=42,
+        name="Ada",
+        department="Engineering",
+        salary=100,
+        status=EmployeeStatus.ACTIVE,
+    )
+
+
+class TestRequestScopedTableReuse:
+    def test_create_opens_each_table_once_and_logs_phases(self, caplog):
+        import logging
+
+        state = {"keys": _empty_keys_arrow(), "emp": _empty_employee_arrow()}
+        opened: list[str] = []
+        tables: list[MagicMock] = []
+
+        def factory(uri, options):
+            opened.append(uri)
+            table = MagicMock()
+            tables.append(table)
+            table.version.return_value = 1
+            if _leaf(uri) == CREATE_KEYS_TABLE:
+
+                def after_key_merge(*a, **k):
+                    state["keys"] = _keys_arrow()
+                    merger = MagicMock()
+                    merger.when_not_matched_insert_all.return_value = merger
+                    merger.execute.return_value = {"num_target_rows_inserted": 1}
+                    return merger
+
+                table.to_pyarrow_table.side_effect = lambda *a, **k: state["keys"]
+                table.merge.side_effect = after_key_merge
+            else:
+
+                def after_emp_merge(*a, **k):
+                    state["emp"] = _employee_arrow(version=1)
+                    merger = MagicMock()
+                    merger.when_not_matched_insert_all.return_value = merger
+                    merger.execute.return_value = {"num_target_rows_inserted": 1}
+                    return merger
+
+                table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
+                table.merge.side_effect = after_emp_merge
+            return table
+
+        svc = _service(factory)
+        with caplog.at_level(logging.INFO, logger="services.fabric_delta_write"):
+            record = svc.create_employee(_create_payload(), idempotency_key="key-1")
+        assert record.version == 1
+        assert [_leaf(uri) for uri in opened] == [CREATE_KEYS_TABLE, "employees"]
+        messages = [r.message for r in caplog.records]
+        assert any("phase=open" in m and "table=employees" in m for m in messages)
+        assert any("phase=refresh" in m for m in messages)
+        assert any("phase=read " in m for m in messages)
+        assert any("phase=merge" in m for m in messages)
+        assert any("phase=readback" in m for m in messages)
+        assert any("duration_ms=" in m for m in messages)
+        for table in tables:
+            assert all(value is not table for value in vars(svc).values())
+
+    def test_external_key_commit_visible_through_refresh_is_idempotent(self):
+        opened: list[str] = []
+
+        def factory(uri, options):
+            opened.append(uri)
+            table = MagicMock()
+            table.version.return_value = 1
+            if _leaf(uri) == CREATE_KEYS_TABLE:
+                state = {"arrow": _empty_keys_arrow()}
+
+                def refresh():
+                    state["arrow"] = _keys_arrow(
+                        idempotency_key="ext", employee_id=42
+                    )
+
+                table.update_incremental.side_effect = refresh
+                table.to_pyarrow_table.side_effect = lambda *a, **k: state["arrow"]
+            else:
+                table.to_pyarrow_table.return_value = _employee_arrow(name="Kept")
+            table.merge.side_effect = AssertionError("merge is not part of replay")
+            return table
+
+        record = _service(factory).create_employee(
+            _create_payload(), idempotency_key="ext"
+        )
+        assert record.name == "Kept"
+        assert [_leaf(uri) for uri in opened] == [CREATE_KEYS_TABLE, "employees"]
+
+    def test_external_employee_commit_visible_through_refresh_is_duplicate(self):
+        def factory(uri, options):
+            table = MagicMock()
+            table.version.return_value = 1
+            if _leaf(uri) == CREATE_KEYS_TABLE:
+                table.to_pyarrow_table.return_value = _empty_keys_arrow()
+            else:
+                state = {"arrow": _empty_employee_arrow()}
+
+                def refresh():
+                    state["arrow"] = _employee_arrow()
+
+                table.update_incremental.side_effect = refresh
+                table.to_pyarrow_table.side_effect = lambda *a, **k: state["arrow"]
+            table.merge.side_effect = AssertionError("duplicate must not merge")
+            return table
+
+        with pytest.raises(DuplicateEmployeeError):
+            _service(factory).create_employee(
+                _create_payload(), idempotency_key="new-key"
+            )
+
+    def test_update_opens_employees_once_and_logs_phases(self, caplog):
+        import logging
+
+        state = {"emp": _employee_arrow(version=2, name="Old")}
+        opened: list[MagicMock] = []
+
+        def factory(uri, options):
+            table = MagicMock()
+            opened.append(table)
+            table.version.return_value = 2
+            table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
+
+            def merge(*a, **k):
+                state["emp"] = _employee_arrow(version=3, name="New")
+                merger = MagicMock()
+                merger.when_matched_update_all.return_value = merger
+                merger.execute.return_value = {"num_target_rows_updated": 1}
+                return merger
+
+            table.merge.side_effect = merge
+            return table
+
+        svc = _service(factory)
+        with caplog.at_level(logging.INFO, logger="services.fabric_delta_write"):
+            updated = svc.update_employee(
+                42,
+                EmployeeUpdate(employee_id=42, expected_version=2, name="New"),
+            )
+        assert updated.version == 3
+        assert len(opened) == 1
+        messages = [r.message for r in caplog.records]
+        assert any("phase=open" in m and "purpose=update_employee" in m for m in messages)
+        assert any("phase=refresh" in m and "purpose=update_occ" in m for m in messages)
+        assert any("phase=refresh" in m and "purpose=update_merge" in m for m in messages)
+        assert any("phase=merge" in m for m in messages)
+        assert any("phase=readback" in m and "purpose=update_readback" in m for m in messages)
+        assert all(value is not opened[0] for value in vars(svc).values())
+
+    def test_refresh_exposes_stale_version_before_merge(self):
+        state = {"emp": _employee_arrow(version=1)}
+
+        def factory(uri, options):
+            table = MagicMock()
+            table.version.return_value = 1
+
+            def refresh():
+                state["emp"] = _employee_arrow(version=4)
+
+            table.update_incremental.side_effect = refresh
+            table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
+            table.merge.side_effect = AssertionError("stale version must not merge")
+            return table
+
+        with pytest.raises(ConcurrencyConflictError) as excinfo:
+            _service(factory).update_employee(
+                42,
+                EmployeeUpdate(employee_id=42, expected_version=1, name="X"),
+            )
+        assert excinfo.value.expected_version == 1
+        assert excinfo.value.actual_version == 4
+
+    def test_concurrent_update_between_reads_conflicts_before_merge(self):
+        state = {"emp": _employee_arrow(version=1, name="Old")}
+        refreshes = {"n": 0}
+
+        def factory(uri, options):
+            table = MagicMock()
+            table.version.return_value = 1
+
+            def refresh():
+                refreshes["n"] += 1
+                if refreshes["n"] >= 2:
+                    state["emp"] = _employee_arrow(version=2, name="Other")
+
+            table.update_incremental.side_effect = refresh
+            table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
+            table.merge.side_effect = AssertionError("concurrent update must not merge")
+            return table
+
+        with pytest.raises(ConcurrencyConflictError) as excinfo:
+            _service(factory).update_employee(
+                42,
+                EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
+            )
+        assert excinfo.value.actual_version == 2
+        assert refreshes["n"] >= 2
+
+    def test_concurrent_commit_visible_on_readback(self):
+        state = {"emp": _employee_arrow(version=1, name="Old")}
+        refreshes = {"n": 0}
+        merges = {"n": 0}
+
+        def factory(uri, options):
+            table = MagicMock()
+            table.version.return_value = 1
+
+            def refresh():
+                refreshes["n"] += 1
+                if refreshes["n"] >= 3:
+                    state["emp"] = _employee_arrow(version=5, name="Other")
+
+            def merge(*a, **k):
+                merges["n"] += 1
+                state["emp"] = _employee_arrow(version=2, name="Mine")
+                merger = MagicMock()
+                merger.when_matched_update_all.return_value = merger
+                merger.execute.return_value = {"num_target_rows_updated": 1}
+                return merger
+
+            table.update_incremental.side_effect = refresh
+            table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
+            table.merge.side_effect = merge
+            return table
+
+        with pytest.raises(ConcurrencyConflictError) as excinfo:
+            _service(factory).update_employee(
+                42,
+                EmployeeUpdate(employee_id=42, expected_version=1, name="Mine"),
+            )
+        assert excinfo.value.actual_version == 5
+        assert merges["n"] == 1
+        assert refreshes["n"] >= 3
+
+    def test_edit_read_does_not_supply_the_update_snapshot(self):
+        state = {"emp": _employee_arrow(version=1, name="Old")}
+        opened: list[MagicMock] = []
+
+        def factory(uri, options):
+            table = MagicMock()
+            opened.append(table)
+            table.version.return_value = 1
+            table.to_pyarrow_table.side_effect = lambda *a, **k: state["emp"]
+
+            def merge(*a, **k):
+                state["emp"] = _employee_arrow(version=2, name="New")
+                merger = MagicMock()
+                merger.when_matched_update_all.return_value = merger
+                merger.execute.return_value = {"num_target_rows_updated": 1}
+                return merger
+
+            table.merge.side_effect = merge
+            return table
+
+        svc = _service(factory)
+        loaded = svc.get_employee(42)
+        updated = svc.update_employee(
+            42,
+            EmployeeUpdate(employee_id=42, expected_version=loaded.version, name="New"),
+        )
+        assert loaded.version == 1
+        assert updated.version == 2
+        assert len(opened) == 2
+        assert opened[0] is not opened[1]

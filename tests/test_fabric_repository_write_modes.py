@@ -196,6 +196,7 @@ class TestDeltaRsMode:
         )
         assert updated.version == 2
         delta.update_employee.assert_called_once()
+        delta.get_employee.assert_not_called()
         read.open_connection.assert_not_called()
         write.update_employee.assert_not_called()
         write.submit_notebook_job.assert_not_called()
@@ -257,10 +258,9 @@ class TestDeltaRsMode:
             repo.create(_create_payload(), idempotency_key="k-dup")
 
     def test_occ_conflict(self):
-        """Stale form version is rejected from the latest Delta row."""
+        """Stale form version is rejected by the writer, which owns the read."""
         read = MagicMock()
         delta = MagicMock()
-        delta.get_employee.return_value = MagicMock(employee_id=9, version=3)
         delta.update_employee.side_effect = ConcurrencyConflictError(
             9, expected_version=1, actual_version=3
         )
@@ -277,7 +277,8 @@ class TestDeltaRsMode:
                 EmployeeUpdate(employee_id=9, expected_version=1, name="X"),
             )
         assert excinfo.value.actual_version == 3
-        delta.update_employee.assert_not_called()
+        delta.update_employee.assert_called_once()
+        delta.get_employee.assert_not_called()
         read.open_connection.assert_not_called()
 
     def test_partial_update_forwarded(self):
@@ -376,6 +377,7 @@ class TestDeltaRsMode:
         assert record.version == 2
         sleep.assert_not_called()
         read.open_connection.assert_not_called()
+        delta.get_employee.assert_not_called()
         delta.update_employee.assert_called_once()
         write.update_employee.assert_not_called()
 
@@ -401,6 +403,7 @@ class TestDeltaRsMode:
             )
         assert excinfo.value.actual_version == 2
         delta.update_employee.assert_called_once()
+        delta.get_employee.assert_not_called()
         read.open_connection.assert_not_called()
 
     def test_second_update_uses_committed_delta_version(self):
@@ -433,6 +436,7 @@ class TestDeltaRsMode:
         assert first.version == 2
         assert second.version == 3
         assert delta.update_employee.call_args_list[1].args[1].expected_version == 2
+        delta.get_employee.assert_not_called()
         read.open_connection.assert_not_called()
 
     def test_edit_record_comes_from_delta_not_sql(self):
@@ -733,10 +737,7 @@ class TestDeltaCommitConflictMapping:
     def test_update_conflict_maps_to_concurrency_with_actual_version(self):
         read = MagicMock()
         delta = MagicMock()
-        delta.get_employee.side_effect = [
-            MagicMock(employee_id=9, version=2),  # pre-check matches form
-            MagicMock(employee_id=9, version=3),  # lost the commit race
-        ]
+        delta.get_employee.return_value = MagicMock(employee_id=9, version=3)
         delta.update_employee.side_effect = DeltaCommitConflictError(
             "Delta transaction conflict during update_employee"
         )
@@ -755,6 +756,7 @@ class TestDeltaCommitConflictMapping:
             )
         assert excinfo.value.expected_version == 2
         assert excinfo.value.actual_version == 3
+        delta.get_employee.assert_called_once()
         assert repo.last_job_id and repo.last_job_id.startswith("delta_rs:update:9")
         write.update_employee.assert_not_called()
         write.submit_notebook_job.assert_not_called()

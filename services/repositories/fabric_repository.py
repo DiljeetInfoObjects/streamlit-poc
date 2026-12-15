@@ -729,20 +729,10 @@ class FabricEmployeeRepository:
 
         assert self._delta_write is not None
         corr = _delta_correlation_id("update", employee_id)
-        # Form base version must still match Delta. The writer checks again
-        # at commit time so a race after this read remains an OCC conflict.
-        try:
-            current = self._delta_write.get_employee(employee_id)
-        except FabricDeltaWriteError as exc:
-            raise RepositoryError(str(exc)) from exc
-        if current is None:
-            raise EmployeeNotFoundError(employee_id)
-        if int(current.version) != int(employee.expected_version):
-            raise ConcurrencyConflictError(
-                employee_id,
-                expected_version=employee.expected_version,
-                actual_version=int(current.version),
-            )
+        # The writer reads the latest Delta version, rejects a stale form
+        # version, and merges with ``t.version = expected_version``. That is
+        # the same conflict result the repository previously raised from its
+        # own pre-read. The edit form uses a separate get_employee call.
         try:
             confirmed = self._delta_write.update_employee(employee_id, employee)
         except (

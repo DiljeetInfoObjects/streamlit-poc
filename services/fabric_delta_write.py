@@ -20,6 +20,7 @@ Do not run notebook and delta_rs writers against the same tables concurrently.
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional, Protocol
 
@@ -60,6 +61,8 @@ class DeltaCommitUncertainError(FabricDeltaWriteError):
 class _DeltaTableLike(Protocol):
     def version(self) -> int: ...
 
+    def update_incremental(self) -> None: ...
+
     def to_pyarrow_table(self, *args: Any, **kwargs: Any) -> pa.Table: ...
 
     def merge(self, *args: Any, **kwargs: Any) -> Any: ...
@@ -92,6 +95,10 @@ def build_storage_options(token: str) -> dict[str, str]:
         "azure_storage_token": token,
         "azure_use_fabric_endpoint": "true",
     }
+
+
+def _table_label(uri: str) -> str:
+    return uri.rstrip("/").rsplit("/", 1)[-1]
 
 
 def _utc_now() -> datetime:
@@ -264,51 +271,148 @@ class FabricDeltaWriteService:
         assert self._cached_token
         return build_storage_options(self._cached_token)
 
-    def _open_table(self, uri: str, *, refresh_token: bool = False) -> _DeltaTableLike:
+    def _open_table(
+        self,
+        uri: str,
+        *,
+        purpose: str,
+        refresh_token: bool = False,
+    ) -> _DeltaTableLike:
+        """Open one Delta table. Caller must not store the result on this service."""
         from deltalake import DeltaTable
 
         options = self.storage_options(refresh=refresh_token)
-        # Log keys only — never values (token lives in options).
-        logger.info(
-            "Opening Delta table uri=%s storage_option_keys=%s",
-            uri,
-            sorted(options.keys()),
-        )
+        label = _table_label(uri)
         factory = self._delta_table_factory or (
             lambda u, o: DeltaTable(u, storage_options=o)
         )
+        started = time.perf_counter()
         try:
             table = factory(uri, options)
         except Exception as exc:  # noqa: BLE001
             raise FabricDeltaWriteError(
                 f"Failed to open Delta table: {type(exc).__name__}: {exc}"
             ) from exc
-        # Touch version() as a light validation that the log is readable.
+        # version() validates that the log loaded with the constructor.
         try:
             _ = table.version()
         except Exception as exc:  # noqa: BLE001
             raise FabricDeltaWriteError(
                 f"Delta table opened but version() failed: {type(exc).__name__}"
             ) from exc
+        # Keys only — the token value lives in options and must not be logged.
+        self._log_delta_timing(
+            phase="open",
+            table=label,
+            purpose=purpose,
+            started=started,
+            uri=uri,
+            storage_option_keys=sorted(options.keys()),
+        )
         return table
+
+    def _refresh_snapshot(
+        self,
+        table: _DeltaTableLike,
+        *,
+        purpose: str,
+        table_label: str,
+    ) -> None:
+        """Load commits that arrived after this object was opened. Not a new client."""
+        started = time.perf_counter()
+        try:
+            table.update_incremental()
+        except Exception as exc:  # noqa: BLE001
+            raise FabricDeltaWriteError(
+                f"Delta snapshot refresh failed during {purpose}: "
+                f"{type(exc).__name__}"
+            ) from exc
+        self._log_delta_timing(
+            phase="refresh",
+            table=table_label,
+            purpose=purpose,
+            started=started,
+        )
+
+    def _query_table(
+        self,
+        table: _DeltaTableLike,
+        *,
+        filters: list[tuple[str, str, Any]],
+        purpose: str,
+        table_label: str,
+        phase: str,
+    ) -> Optional[dict[str, Any]]:
+        started = time.perf_counter()
+        try:
+            arrow = table.to_pyarrow_table(filters=filters)
+        finally:
+            self._log_delta_timing(
+                phase=phase,
+                table=table_label,
+                purpose=purpose,
+                started=started,
+            )
+        return _row_dict_from_table(arrow)
+
+    def _log_delta_timing(
+        self,
+        *,
+        phase: str,
+        table: str,
+        purpose: str,
+        started: float,
+        uri: Optional[str] = None,
+        storage_option_keys: Optional[list[str]] = None,
+    ) -> None:
+        duration_ms = (time.perf_counter() - started) * 1000
+        if uri is None:
+            logger.info(
+                "delta_timing phase=%s table=%s purpose=%s duration_ms=%.1f",
+                phase,
+                table,
+                purpose,
+                duration_ms,
+            )
+            return
+        logger.info(
+            "delta_timing phase=open table=%s purpose=%s duration_ms=%.1f "
+            "uri=%s storage_option_keys=%s",
+            table,
+            purpose,
+            duration_ms,
+            uri,
+            storage_option_keys,
+        )
 
     def validate_tables(self) -> dict[str, int]:
         """Open both tables and return their current Delta versions."""
-        employees = self._open_table(self.employees_uri(), refresh_token=True)
-        keys = self._open_table(self.create_keys_uri())
+        employees = self._open_table(
+            self.employees_uri(),
+            purpose="validate_tables",
+            refresh_token=True,
+        )
+        keys = self._open_table(self.create_keys_uri(), purpose="validate_tables")
         return {
             "employees_version": int(employees.version()),
             "employee_create_keys_version": int(keys.version()),
         }
 
     def get_employee(self, employee_id: int) -> Optional[EmployeeRecord]:
+        """Latest employee on a new table object. Not reused by create or update."""
         if employee_id <= 0:
             raise ValueError("employee_id must be a positive integer")
-        table = self._open_table(self.employees_uri())
-        arrow = table.to_pyarrow_table(
-            filters=[("employee_id", "=", int(employee_id))]
+        table = self._open_table(self.employees_uri(), purpose="get_employee")
+        self._refresh_snapshot(
+            table, purpose="get_employee", table_label="employees"
         )
-        row = _row_dict_from_table(arrow)
+        row = self._query_table(
+            table,
+            filters=[("employee_id", "=", int(employee_id))],
+            purpose="get_employee",
+            table_label="employees",
+            phase="read",
+        )
         if row is None:
             return None
         return _employee_record_from_row(row)
@@ -317,11 +421,21 @@ class FabricDeltaWriteService:
         key = (idempotency_key or "").strip()
         if not key:
             raise ValueError("idempotency_key is required")
-        table = self._open_table(self.create_keys_uri())
-        arrow = table.to_pyarrow_table(
-            filters=[("idempotency_key", "=", key)]
+        table = self._open_table(
+            self.create_keys_uri(), purpose="get_idempotency_record"
         )
-        return _row_dict_from_table(arrow)
+        self._refresh_snapshot(
+            table,
+            purpose="get_idempotency_record",
+            table_label=CREATE_KEYS_TABLE,
+        )
+        return self._query_table(
+            table,
+            filters=[("idempotency_key", "=", key)],
+            purpose="get_idempotency_record",
+            table_label=CREATE_KEYS_TABLE,
+            phase="read",
+        )
 
     def _employee_source_table(self, row: Mapping[str, Any]) -> pa.Table:
         created = _as_datetime(row["created_at"]) or _utc_now()
@@ -363,7 +477,9 @@ class FabricDeltaWriteService:
         when_not_matched_insert_all: bool = False,
         matched_predicate: Optional[str] = None,
         operation: str,
+        table_label: str,
     ) -> dict[str, Any]:
+        started = time.perf_counter()
         try:
             merger = delta_table.merge(
                 source=source,
@@ -395,6 +511,13 @@ class FabricDeltaWriteService:
             raise FabricDeltaWriteError(
                 f"Delta merge failed during {operation}: {type(exc).__name__}"
             ) from exc
+        finally:
+            self._log_delta_timing(
+                phase="merge",
+                table=table_label,
+                purpose=operation,
+                started=started,
+            )
 
         if metrics is None:
             raise DeltaCommitUncertainError(
@@ -425,32 +548,29 @@ class FabricDeltaWriteService:
         if not key:
             raise ValueError("idempotency_key is required")
 
-        # 1) Same-key replay
-        prior = self.get_idempotency_record(key)
+        # One object per table for this call. Dropped when the method returns.
+        keys = self._open_table(self.create_keys_uri(), purpose="create_employee")
+        prior = self._read_idempotency_key(keys, key, purpose="create_idempotency_lookup")
         if prior is not None:
-            bound_id = int(prior["employee_id"])
-            if bound_id != int(employee.employee_id):
-                raise DuplicateEmployeeError(employee.employee_id)
-            existing = self.get_employee(bound_id)
-            if existing is None:
-                raise FabricDeltaWriteError(
-                    f"Idempotency key {key!r} is bound to employee_id={bound_id} "
-                    "but the employees row is missing (two-table atomicity gap)"
-                )
-            logger.info(
-                "Idempotent create replay key_present employee_id=%s",
-                bound_id,
-            )
-            return existing
+            return self._replay_existing_create(employee, key, prior)
 
-        # 2) Duplicate employee_id
-        if self.get_employee(int(employee.employee_id)) is not None:
+        employees = self._open_table(self.employees_uri(), purpose="create_employee")
+        if self._read_employee_record(
+            employees,
+            int(employee.employee_id),
+            purpose="create_duplicate_check",
+            phase="read",
+        ) is not None:
             raise DuplicateEmployeeError(employee.employee_id)
 
         now = _utc_now()
 
-        # 3) Claim idempotency key (commit A) — not atomic with employee insert.
-        keys_table = self._open_table(self.create_keys_uri())
+        # Refresh again so a key committed during the employee check is visible
+        # before we write our own claim.
+        prior = self._read_idempotency_key(keys, key, purpose="create_claim")
+        if prior is not None:
+            return self._replay_existing_create(employee, key, prior, employees)
+
         key_source = self._keys_source_table(
             {
                 "idempotency_key": key,
@@ -461,14 +581,17 @@ class FabricDeltaWriteService:
             }
         )
         self._execute_merge(
-            keys_table,
+            keys,
             source=key_source,
             predicate="t.idempotency_key = s.idempotency_key",
             when_not_matched_insert_all=True,
             operation="claim_idempotency_key",
+            table_label=CREATE_KEYS_TABLE,
         )
 
-        claimed = self.get_idempotency_record(key)
+        claimed = self._read_idempotency_key(
+            keys, key, purpose="create_claim_readback", phase="readback"
+        )
         if claimed is None:
             raise DeltaCommitUncertainError(
                 "Idempotency key claim did not become visible; outcome uncertain"
@@ -477,7 +600,12 @@ class FabricDeltaWriteService:
             raise DuplicateEmployeeError(employee.employee_id)
 
         # Another writer may have inserted the employee after our existence check.
-        already = self.get_employee(int(employee.employee_id))
+        already = self._read_employee_record(
+            employees,
+            int(employee.employee_id),
+            purpose="create_race_check",
+            phase="read",
+        )
         if already is not None:
             logger.info(
                 "Create treated as replay after key claim employee_id=%s",
@@ -485,8 +613,6 @@ class FabricDeltaWriteService:
             )
             return already
 
-        # 4) Insert employee (commit B)
-        employees = self._open_table(self.employees_uri())
         emp_source = self._employee_source_table(
             {
                 "employee_id": int(employee.employee_id),
@@ -505,19 +631,22 @@ class FabricDeltaWriteService:
             predicate="t.employee_id = s.employee_id",
             when_not_matched_insert_all=True,
             operation="insert_employee",
+            table_label="employees",
         )
 
-        landed = self.get_employee(int(employee.employee_id))
+        landed = self._read_employee_record(
+            employees,
+            int(employee.employee_id),
+            purpose="create_readback",
+            phase="readback",
+        )
         if landed is None:
-            # Concurrent insert may have won without our row becoming visible,
-            # or commit appeared to succeed without a readable row.
             raise DeltaCommitUncertainError(
                 f"Employee insert for employee_id={employee.employee_id} "
                 f"did not become visible after merge metrics={metrics!r}; "
                 "outcome uncertain"
             )
         if landed.version != 1:
-            # Unexpected — do not invent success semantics.
             raise FabricDeltaWriteError(
                 f"Inserted employee_id={employee.employee_id} has unexpected "
                 f"version={landed.version}"
@@ -527,6 +656,103 @@ class FabricDeltaWriteService:
             employee.employee_id,
         )
         return landed
+
+    def _read_idempotency_key(
+        self,
+        keys: _DeltaTableLike,
+        key: str,
+        *,
+        purpose: str,
+        phase: str = "read",
+    ) -> Optional[dict[str, Any]]:
+        self._refresh_snapshot(
+            keys, purpose=purpose, table_label=CREATE_KEYS_TABLE
+        )
+        return self._query_table(
+            keys,
+            filters=[("idempotency_key", "=", key)],
+            purpose=purpose,
+            table_label=CREATE_KEYS_TABLE,
+            phase=phase,
+        )
+
+    def _read_employee_record(
+        self,
+        employees: _DeltaTableLike,
+        employee_id: int,
+        *,
+        purpose: str,
+        phase: str,
+    ) -> Optional[EmployeeRecord]:
+        self._refresh_snapshot(
+            employees, purpose=purpose, table_label="employees"
+        )
+        row = self._query_table(
+            employees,
+            filters=[("employee_id", "=", int(employee_id))],
+            purpose=purpose,
+            table_label="employees",
+            phase=phase,
+        )
+        if row is None:
+            return None
+        return _employee_record_from_row(row)
+
+    def _replay_existing_create(
+        self,
+        employee: EmployeeCreate,
+        key: str,
+        prior: Mapping[str, Any],
+        employees: Optional[_DeltaTableLike] = None,
+    ) -> EmployeeRecord:
+        bound_id = int(prior["employee_id"])
+        if bound_id != int(employee.employee_id):
+            raise DuplicateEmployeeError(employee.employee_id)
+        if employees is None:
+            # Key was already present. This is the one employees open for the call.
+            existing = self.get_employee(bound_id)
+        else:
+            existing = self._read_employee_record(
+                employees,
+                bound_id,
+                purpose="create_replay",
+                phase="read",
+            )
+        if existing is None:
+            raise FabricDeltaWriteError(
+                f"Idempotency key {key!r} is bound to employee_id={bound_id} "
+                "but the employees row is missing (two-table atomicity gap)"
+            )
+        logger.info(
+            "Idempotent create replay key_present employee_id=%s",
+            bound_id,
+        )
+        return existing
+
+    def _require_current_employee(
+        self,
+        employees: _DeltaTableLike,
+        employee_id: int,
+        employee: EmployeeUpdate,
+        *,
+        purpose: str,
+    ) -> EmployeeRecord:
+        """Refresh, read, and reject a missing row or a stale form version."""
+        current = self._read_employee_record(
+            employees,
+            employee_id,
+            purpose=purpose,
+            phase="read",
+        )
+        if current is None:
+            raise EmployeeNotFoundError(employee_id)
+        if current.version != employee.expected_version:
+            raise ConcurrencyConflictError(
+                employee_id,
+                expected_version=employee.expected_version,
+                actual_version=current.version,
+            )
+        return current
 
     def update_employee(
         self,
@@ -541,16 +767,22 @@ class FabricDeltaWriteService:
         if not employee.has_updates():
             raise ValueError("At least one field to update is required")
 
-        current = self.get_employee(employee_id)
-        if current is None:
-            raise EmployeeNotFoundError(employee_id)
+        employees = self._open_table(self.employees_uri(), purpose="update_employee")
+        current = self._require_current_employee(
+            employees,
+            employee_id,
+            employee,
+            purpose="update_occ",
+        )
 
-        if current.version != employee.expected_version:
-            raise ConcurrencyConflictError(
-                employee_id,
-                expected_version=employee.expected_version,
-                actual_version=current.version,
-            )
+        # A commit may land after the OCC read. Refresh and re-read before merge
+        # so the written fields and the version check use that snapshot.
+        current = self._require_current_employee(
+            employees,
+            employee_id,
+            employee,
+            purpose="update_merge",
+        )
 
         new_name = employee.name if employee.name is not None else current.name
         new_dept = (
@@ -566,7 +798,6 @@ class FabricDeltaWriteService:
         new_updated = _utc_now()
         created_at = current.created_at or new_updated
 
-        employees = self._open_table(self.employees_uri())
         source = self._employee_source_table(
             {
                 "employee_id": int(employee_id),
@@ -590,6 +821,7 @@ class FabricDeltaWriteService:
             predicate=predicate,
             when_matched_update_all=True,
             operation="update_employee",
+            table_label="employees",
         )
         logger.info(
             "Delta update commit succeeded employee_id=%s expected_version=%s "
@@ -600,7 +832,12 @@ class FabricDeltaWriteService:
             sorted(metrics.keys()) if metrics else [],
         )
 
-        after = self.get_employee(employee_id)
+        after = self._read_employee_record(
+            employees,
+            employee_id,
+            purpose="update_readback",
+            phase="readback",
+        )
         if after is None:
             raise DeltaCommitUncertainError(
                 f"Employee {employee_id} missing after OCC merge; outcome uncertain "
