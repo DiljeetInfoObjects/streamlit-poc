@@ -26,10 +26,29 @@ _HIDDEN_COLUMNS = (
 )
 
 
+def _search_clause(dialect: str) -> str:
+    """Case-insensitive substring match.
+
+    Fabric's SQL endpoint compares ``LIKE`` with a case-sensitive collation,
+    so ``ada`` does not match ``Ada``. The wildcards stay in SQL. A bound
+    ``%term%`` pattern is not treated as a wildcard there and matches nothing.
+    """
+    if dialect == "tsql":
+        return (
+            "(CHARINDEX(LOWER(?), LOWER(customer_name)) > 0 "
+            "OR CHARINDEX(LOWER(?), LOWER(customer_id)) > 0)"
+        )
+    return (
+        "(INSTR(LOWER(customer_name), LOWER(?)) > 0 "
+        "OR INSTR(LOWER(customer_id), LOWER(?)) > 0)"
+    )
+
+
 def build_customer_where(
     *,
     search: Optional[str],
     called_filter: str,
+    dialect: str,
 ) -> tuple[str, list[Any]]:
     """Return an AND-suffix (possibly empty) and bound parameters.
 
@@ -39,12 +58,14 @@ def build_customer_where(
         raise ValueError(
             f"called_filter must be one of: {', '.join(CALLED_FILTERS)}"
         )
+    if dialect not in {"tsql", "sqlite"}:
+        raise ValueError(f"Unsupported SQL dialect: {dialect}")
     clauses: list[str] = []
     params: list[Any] = []
     if search and search.strip():
-        pattern = f"%{search.strip()}%"
-        clauses.append("(customer_name LIKE ? OR customer_id LIKE ?)")
-        params.extend([pattern, pattern])
+        term = search.strip()
+        clauses.append(_search_clause(dialect))
+        params.extend([term, term])
     if called_filter == "Called":
         clauses.append("called = 1")
     elif called_filter == "Not Called":
@@ -68,7 +89,9 @@ def customer_page_sql(
     """
     if dialect not in {"tsql", "sqlite"}:
         raise ValueError(f"Unsupported SQL dialect: {dialect}")
-    where, params = build_customer_where(search=search, called_filter=called_filter)
+    where, params = build_customer_where(
+        search=search, called_filter=called_filter, dialect=dialect
+    )
     columns = ", ".join(CUSTOMER_VISIBLE_COLUMNS)
     count_sql = f"SELECT COUNT(*) AS total FROM {table} WHERE 1=1{where}"
     if dialect == "tsql":

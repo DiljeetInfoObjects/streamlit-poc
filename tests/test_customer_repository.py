@@ -155,9 +155,10 @@ def test_sql_selects_visible_columns_only():
         dialect="tsql",
     )
     assert "OFFSET ? ROWS FETCH NEXT ? ROWS ONLY" in page_sql
+    assert "CHARINDEX(LOWER(?), LOWER(customer_name))" in page_sql
     assert "phone" not in page_sql
     assert "created_at" not in page_sql
-    assert params == ["%Ada%", "%Ada%"]
+    assert params == ["Ada", "Ada"]
     assert "called = 0 OR called IS NULL" in count_sql
 
     _, sqlite_page, _ = customer_page_sql(
