@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Optional, Union
 
+from services.customer_models import CustomerRecord
 from services.repositories.base import RepositoryError
 
 
@@ -36,3 +38,14 @@ class CustomerConcurrencyConflictError(RepositoryError):
             f"Concurrency conflict for customer {customer_id}: "
             f"expected_called={expected_called!r}, actual_called={actual_called!r}"
         )
+
+
+CalledWriteError = Union[CustomerNotFoundError, CustomerConcurrencyConflictError]
+
+
+@dataclass
+class CalledBatchResult:
+    """Rows saved by one called write, plus the rows that write did not change."""
+
+    saved: list[CustomerRecord] = field(default_factory=list)
+    errors: list[CalledWriteError] = field(default_factory=list)

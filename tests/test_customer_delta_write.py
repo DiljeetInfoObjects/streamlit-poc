@@ -262,3 +262,144 @@ def test_repository_uncertain_commit_is_not_retried():
     assert "Do not retry automatically" in str(caught.value)
     assert delta.update_customer_called.call_count == 1
     assert delta.get_customer.call_count == 0
+
+
+def test_bulk_called_updates_mixed_values_in_one_commit(tmp_path):
+    path = tmp_path / "customers"
+    created = datetime(2024, 6, 1, 12, 0, 0)
+    write_deltalake(
+        str(path),
+        pa.table(
+            {
+                "customer_id": pa.array(
+                    ["C100001", "C100002", "C100003"], type=pa.string()
+                ),
+                "customer_name": pa.array(["Ada", "Bea", "Cara"], type=pa.string()),
+                "city": pa.array(["Austin", "Boston", "Dallas"], type=pa.string()),
+                "segment": pa.array(["A", "B", "C"], type=pa.string()),
+                "called": pa.array([False, None, True], type=pa.bool_()),
+                "phone": pa.array(["555-0100", "555-0199", "555-0177"], type=pa.string()),
+                "email": pa.array(
+                    ["ada@example.com", "bea@example.com", "cara@example.com"],
+                    type=pa.string(),
+                ),
+                "address": pa.array(["1 Main", "2 Main", "3 Main"], type=pa.string()),
+                "annual_revenue": pa.array([10.5, 20.5, 30.5], type=pa.float64()),
+                "created_at": pa.array([created, created, created], type=pa.timestamp("us")),
+            }
+        ),
+    )
+    version = int(DeltaTable(str(path)).version())
+    merges: list[str] = []
+
+    def factory(uri, options):
+        _ = (uri, options)
+        table = DeltaTable(str(path))
+        original = table.merge
+
+        def merge(*args, **kwargs):
+            merges.append(kwargs["predicate"])
+            assert set(kwargs["source"].column_names) == {
+                "customer_id",
+                "called",
+                "expected_called",
+            }
+            assert kwargs["source"].num_rows == 3
+            return original(*args, **kwargs)
+
+        table.merge = merge
+        return table
+
+    svc = FabricDeltaWriteService(
+        _settings(),
+        token_provider=lambda: "token",
+        delta_table_factory=factory,
+    )
+    result = svc.update_customers_called(
+        [
+            {"customer_id": "C100001", "expected_called": False, "called": True},
+            {"customer_id": "C100002", "expected_called": None, "called": True},
+            # Stored called is True. A different expected value must not match.
+            {"customer_id": "C100003", "expected_called": None, "called": False},
+        ]
+    )
+    assert merges == [
+        "t.customer_id = s.customer_id AND "
+        "(t.called IS NOT DISTINCT FROM s.expected_called)"
+    ]
+    assert int(DeltaTable(str(path)).version()) == version + 1
+    assert {row.customer_id for row in result.saved} == {"C100001", "C100002"}
+    assert [error.customer_id for error in result.errors] == ["C100003"]
+    assert result.errors[0].actual_called is True
+    assert _row(path, "C100001")["called"] is True
+    assert _row(path, "C100001")["phone"] == "555-0100"
+    assert _row(path, "C100002")["called"] is True
+    assert _row(path, "C100002")["email"] == "bea@example.com"
+    assert _row(path, "C100003")["called"] is True
+    assert _row(path, "C100003")["address"] == "3 Main"
+    assert "expected_called" not in DeltaTable(str(path)).schema().to_arrow().names
+
+
+class _CommitFailedError(Exception):
+    pass
+
+
+# _is_commit_conflict matches the delta-rs exception name.
+_CommitFailedError.__name__ = "CommitFailedError"
+
+
+def test_batch_commit_conflict_rereads_once_and_does_not_merge_again(tmp_path):
+    path = tmp_path / "customers"
+    version = _write_table(path, [False, None])
+    merges = {"count": 0}
+
+    def factory(uri, options):
+        _ = (uri, options)
+        table = DeltaTable(str(path))
+        original_merge = table.merge
+
+        def merge(*args, **kwargs):
+            _ = (args, kwargs, original_merge)
+            merges["count"] += 1
+            raise _CommitFailedError("a concurrent transaction added new data")
+
+        table.merge = merge
+        return table
+
+    svc = FabricDeltaWriteService(
+        _settings(),
+        token_provider=lambda: "token",
+        delta_table_factory=factory,
+    )
+    repo = FabricCustomerRepository(
+        _settings(),
+        read_service=MagicMock(),
+        delta_write_service=svc,
+    )
+    result = repo.update_called_many(
+        [
+            {"customer_id": "C100001", "expected_called": False, "called": True},
+            {"customer_id": "C100002", "expected_called": None, "called": True},
+        ]
+    )
+    assert merges["count"] == 1
+    assert result.saved == []
+    assert {error.customer_id for error in result.errors} == {"C100001", "C100002"}
+    assert int(DeltaTable(str(path)).version()) == version
+
+
+def test_batch_uncertain_commit_is_not_retried():
+    delta = MagicMock()
+    delta.update_customers_called.side_effect = DeltaCommitUncertainError("unknown")
+    repo = FabricCustomerRepository(
+        _settings(),
+        read_service=MagicMock(),
+        delta_write_service=delta,
+    )
+    with pytest.raises(WriteStateUnknownError) as caught:
+        repo.update_called_many(
+            [{"customer_id": "C100001", "expected_called": False, "called": True}]
+        )
+    assert "Do not retry automatically" in str(caught.value)
+    assert delta.update_customers_called.call_count == 1
+    assert delta.get_customers.call_count == 0

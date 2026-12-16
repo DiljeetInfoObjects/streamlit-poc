@@ -13,13 +13,16 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from services.customer_errors import (
+    CalledBatchResult,
     CustomerConcurrencyConflictError,
     CustomerNotFoundError,
 )
 from services.customer_models import (
     CustomerPage,
     CustomerRecord,
+    called_equal,
     normalize_called,
+    prepared_called_writes,
 )
 from services.customer_query import customer_page_sql
 from services.fabric_read import ConnectionStatus
@@ -239,6 +242,121 @@ class SqliteCustomerRepository:
         if updated is None:
             raise CustomerNotFoundError(customer_id)
         return _row_to_record(updated)
+
+    def update_called_many(
+        self,
+        updates: list[dict[str, Any]],
+    ) -> CalledBatchResult:
+        """Compare-and-swap every changed row in one transaction."""
+        prepared = prepared_called_writes(updates)
+        if not prepared:
+            return CalledBatchResult()
+        saved: list[CustomerRecord] = []
+        errors: list[CustomerNotFoundError | CustomerConcurrencyConflictError] = []
+        with self._lock, self._connect() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for customer_id, expected, called in prepared:
+                    saved_row, error = _apply_called_change(
+                        conn,
+                        customer_id,
+                        expected=expected,
+                        called=called,
+                    )
+                    if saved_row is not None:
+                        saved.append(saved_row)
+                    if error is not None:
+                        errors.append(error)
+                conn.execute("COMMIT")
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise RepositoryError(
+                    f"Customer update failed: {type(exc).__name__}"
+                ) from exc
+        return CalledBatchResult(saved=saved, errors=errors)
+
+
+def _apply_called_change(
+    conn: sqlite3.Connection,
+    customer_id: str,
+    *,
+    expected: Optional[bool],
+    called: bool,
+) -> tuple[Optional[CustomerRecord], Optional[CustomerNotFoundError | CustomerConcurrencyConflictError]]:
+    current = conn.execute(
+        """
+        SELECT customer_id, customer_name, city, segment, called
+        FROM customers_poc WHERE customer_id = ?
+        """,
+        (customer_id,),
+    ).fetchone()
+    if current is None:
+        return None, CustomerNotFoundError(customer_id)
+    actual = normalize_called(current["called"])
+    if not called_equal(actual, expected):
+        if called_equal(actual, called):
+            return _row_to_record(current), None
+        return None, CustomerConcurrencyConflictError(
+            customer_id,
+            expected_called=expected,
+            actual_called=actual,
+        )
+    if called_equal(actual, called):
+        return _row_to_record(current), None
+    cursor = conn.execute(
+        """
+        UPDATE customers_poc
+        SET called = ?
+        WHERE customer_id = ?
+          AND (
+            (? IS NULL AND called IS NULL)
+            OR called = ?
+          )
+        """,
+        (
+            _called_to_db(called),
+            customer_id,
+            _called_to_db(expected),
+            _called_to_db(expected),
+        ),
+    )
+    if cursor.rowcount != 1:
+        again = conn.execute(
+            "SELECT called FROM customers_poc WHERE customer_id = ?",
+            (customer_id,),
+        ).fetchone()
+        if again is None:
+            return None, CustomerNotFoundError(customer_id)
+        actual_now = normalize_called(again["called"])
+        if called_equal(actual_now, called):
+            visible = conn.execute(
+                """
+                SELECT customer_id, customer_name, city, segment, called
+                FROM customers_poc WHERE customer_id = ?
+                """,
+                (customer_id,),
+            ).fetchone()
+            if visible is None:
+                return None, CustomerNotFoundError(customer_id)
+            return _row_to_record(visible), None
+        return None, CustomerConcurrencyConflictError(
+            customer_id,
+            expected_called=expected,
+            actual_called=actual_now,
+        )
+    updated = conn.execute(
+        """
+        SELECT customer_id, customer_name, city, segment, called
+        FROM customers_poc WHERE customer_id = ?
+        """,
+        (customer_id,),
+    ).fetchone()
+    if updated is None:
+        return None, CustomerNotFoundError(customer_id)
+    return _row_to_record(updated), None
 
 
 def _row_to_record(row: Any) -> CustomerRecord:

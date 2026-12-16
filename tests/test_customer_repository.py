@@ -147,6 +147,42 @@ def test_update_called_changes_only_called_and_conflicts(tmp_path):
         assert exc.customer_id == "missing"
 
 
+def test_update_called_many_saves_matches_and_leaves_conflicts(tmp_path):
+    repo = _repo(tmp_path)
+    _seed(repo)
+    result = repo.update_called_many(
+        [
+            {"customer_id": "C100001", "expected_called": False, "called": True},
+            {"customer_id": "C100002", "expected_called": None, "called": True},
+            {"customer_id": "C100003", "expected_called": None, "called": False},
+        ]
+    )
+    assert {row.customer_id: row.called for row in result.saved} == {
+        "C100001": True,
+        "C100002": True,
+    }
+    assert len(result.errors) == 1
+    assert result.errors[0].customer_id == "C100003"
+    assert result.errors[0].actual_called is True
+    with repo._connect() as conn:
+        rows = {
+            row["customer_id"]: row
+            for row in conn.execute(
+                """
+                SELECT customer_id, called, phone, email, address, annual_revenue
+                FROM customers_poc
+                WHERE customer_id IN ('C100001', 'C100002', 'C100003')
+                """
+            ).fetchall()
+        }
+    assert rows["C100001"]["called"] == 1
+    assert rows["C100001"]["phone"] == "p1"
+    assert rows["C100002"]["called"] == 1
+    assert rows["C100002"]["email"] == "e2"
+    assert rows["C100003"]["called"] == 1
+    assert rows["C100003"]["address"] == "a3"
+
+
 def test_sql_selects_visible_columns_only():
     count_sql, page_sql, params = customer_page_sql(
         "[dbo].[customers_poc]",

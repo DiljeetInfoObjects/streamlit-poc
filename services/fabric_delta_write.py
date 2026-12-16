@@ -28,10 +28,16 @@ import pyarrow as pa
 
 from config.settings import Settings, get_settings
 from services.customer_errors import (
+    CalledBatchResult,
     CustomerConcurrencyConflictError,
     CustomerNotFoundError,
 )
-from services.customer_models import CustomerRecord, called_equal, normalize_called
+from services.customer_models import (
+    CustomerRecord,
+    called_equal,
+    normalize_called,
+    prepared_called_writes,
+)
 from services.employee_models import EmployeeCreate, EmployeeRecord, EmployeeUpdate
 from services.logging_config import get_logger
 from services.repositories.base import (
@@ -1210,6 +1216,126 @@ class FabricDeltaWriteService:
         )
         return confirmed
 
+    def update_customers_called(
+        self,
+        updates: list[Mapping[str, Any]],
+    ) -> CalledBatchResult:
+        """Compare-and-swap ``called`` for every changed row in one MERGE.
+
+        delta-rs writes one ``execute()`` as one transaction. The source may
+        contain many rows. ``expected_called`` is compared per row and is not
+        written to the table. A losing commit is not retried.
+        """
+        prepared = prepared_called_writes(updates)
+        if not prepared:
+            return CalledBatchResult()
+
+        table = self._open_table(
+            self.customers_uri(), purpose="update_customers_called"
+        )
+        self._refresh_snapshot(
+            table,
+            purpose="update_customers_called",
+            table_label="customers_poc",
+        )
+        source = pa.table(
+            {
+                "customer_id": pa.array(
+                    [customer_id for customer_id, _, _ in prepared],
+                    type=pa.string(),
+                ),
+                "called": pa.array(
+                    [called for _, _, called in prepared],
+                    type=pa.bool_(),
+                ),
+                "expected_called": pa.array(
+                    [expected for _, expected, _ in prepared],
+                    type=pa.bool_(),
+                ),
+            }
+        )
+        if set(source.column_names) != {
+            "customer_id",
+            "called",
+            "expected_called",
+        }:
+            raise FabricDeltaWriteError(
+                "customer batch source must contain only customer_id, called, "
+                "and expected_called"
+            )
+        metrics = self._execute_merge(
+            table,
+            source=source,
+            predicate=_CUSTOMER_CALLED_BATCH_PREDICATE,
+            matched_updates={"called": "s.called"},
+            operation="update_customers_called",
+            table_label="customers_poc",
+        )
+        updated_rows = _merge_metric_count(
+            metrics,
+            "num_target_rows_updated",
+            operation="update_customers_called",
+        )
+        logger.info(
+            "Delta customer called batch merge finished source_rows=%s "
+            "num_target_rows_updated=%s",
+            len(prepared),
+            updated_rows,
+        )
+        if updated_rows > len(prepared):
+            raise CustomerDeltaIntegrityError(
+                operation="update_customers_called",
+                customer_id="batch",
+                affected_rows=updated_rows,
+            )
+        matches = self._read_customers_by_ids(
+            table,
+            [customer_id for customer_id, _, _ in prepared],
+            purpose="update_customers_readback",
+            phase="readback",
+        )
+        result = _called_batch_from_rows(prepared, matches)
+        if len(result.saved) < updated_rows:
+            raise DeltaCommitUncertainError(
+                "update_customers_called read-back confirmed "
+                f"{len(result.saved)} rows after updating {updated_rows}; "
+                "outcome uncertain"
+            )
+        return result
+
+    def get_customers(self, customer_ids: list[str]) -> dict[str, CustomerRecord]:
+        """Latest visible fields for these ids. Does not write."""
+        ids: list[str] = []
+        seen: set[str] = set()
+        for customer_id in customer_ids:
+            cleaned = _require_customer_id(customer_id)
+            if cleaned in seen:
+                continue
+            seen.add(cleaned)
+            ids.append(cleaned)
+        if not ids:
+            return {}
+        table = self._open_table(self.customers_uri(), purpose="get_customers")
+        self._refresh_snapshot(
+            table, purpose="get_customers", table_label="customers_poc"
+        )
+        rows = self._read_customers_by_ids(
+            table,
+            ids,
+            purpose="get_customers",
+            phase="read",
+        )
+        found: dict[str, CustomerRecord] = {}
+        for row in rows:
+            customer_id = str(row["customer_id"])
+            if customer_id in found:
+                raise FabricDeltaWriteError(
+                    f"customer_id={customer_id} matched more than one row; "
+                    "refusing to treat the read as one customer"
+                )
+            found[customer_id] = _customer_record_from_row(row)
+        return found
+
     def _require_customer_for_called_update(
         self,
         table: _DeltaTableLike,
@@ -1271,12 +1397,82 @@ class FabricDeltaWriteService:
             return []
         return arrow.to_pylist()
 
+    def _read_customers_by_ids(
+        self,
+        table: _DeltaTableLike,
+        customer_ids: list[str],
+        *,
+        purpose: str,
+        phase: str,
+    ) -> list[dict[str, Any]]:
+        if not customer_ids:
+            return []
+        started = time.perf_counter()
+        try:
+            arrow = table.to_pyarrow_table(
+                filters=[("customer_id", "in", list(customer_ids))],
+                engine="datafusion",
+            )
+        finally:
+            self._log_delta_timing(
+                phase=phase,
+                table="customers_poc",
+                purpose=purpose,
+                started=started,
+            )
+        if arrow is None or arrow.num_rows == 0:
+            return []
+        return arrow.to_pylist()
+
 
 def _require_customer_id(customer_id: str) -> str:
     cleaned = (customer_id or "").strip()
     if not cleaned:
         raise ValueError("customer_id is required")
     return cleaned
+
+
+# One MERGE matches each source row to its own expected called value, including
+# null. expected_called stays on the source and is not a target column.
+# Parentheses keep the null-safe comparison from being parsed as part of AND.
+_CUSTOMER_CALLED_BATCH_PREDICATE = (
+    "t.customer_id = s.customer_id AND "
+    "(t.called IS NOT DISTINCT FROM s.expected_called)"
+)
+
+
+def _called_batch_from_rows(
+    prepared: list[tuple[str, Optional[bool], bool]],
+    matches: list[Mapping[str, Any]],
+) -> CalledBatchResult:
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for row in matches:
+        customer_id = str(row["customer_id"])
+        if customer_id in by_id:
+            raise DeltaCommitUncertainError(
+                "update_customers_called read-back found more than one row "
+                f"for customer_id={customer_id}; outcome uncertain"
+            )
+        by_id[customer_id] = row
+    saved: list[CustomerRecord] = []
+    errors: list[CustomerNotFoundError | CustomerConcurrencyConflictError] = []
+    for customer_id, expected, called in prepared:
+        row = by_id.get(customer_id)
+        if row is None:
+            errors.append(CustomerNotFoundError(customer_id))
+            continue
+        actual = normalize_called(row.get("called"))
+        if called_equal(actual, called):
+            saved.append(_customer_record_from_row(row))
+            continue
+        errors.append(
+            CustomerConcurrencyConflictError(
+                customer_id,
+                expected_called=expected,
+                actual_called=actual,
+            )
+        )
+    return CalledBatchResult(saved=saved, errors=errors)
 
 
 def _customer_called_predicate(expected_called: Optional[bool]) -> str:

@@ -10,11 +10,16 @@ from services.customer_directory_ui import (
     apply_customer_overlay,
     apply_update_status,
     begin_called_update,
+    bulk_toggle_called_edits,
+    called_edits_from_selection,
     change_directory_page,
     conflict_already_has_called,
     finish_update_failure,
     finish_update_success,
+    has_unsaved_called_edits,
     locked_display_rows,
+    note_update_success,
+    page_all_called,
     refresh_directory,
     reset_page_for_query_change,
     run_shared_update,
@@ -138,7 +143,7 @@ def test_overlay_clamps_when_the_page_disappears():
     assert view.rows == []
 
 
-def test_queue_rejects_multiple_edits_and_restores_generation():
+def test_queue_accepts_every_changed_called_checkbox():
     state = {
         "customer_update_phase": None,
         "customer_editor_generation": 4,
@@ -154,12 +159,21 @@ def test_queue_rejects_multiple_edits_and_restores_generation():
         edited_rows={0: {"called": True}, 1: {"called": True}},
         page_rows=page,
     )
-    assert outcome == "rejected"
-    assert state["customer_update_phase"] is None
-    assert state["customer_pending"] is None if "customer_pending" in state else True
-    assert state["customer_editor_generation"] == 5
+    assert outcome == "queued"
+    assert [item["customer_id"] for item in state["customer_pending"]] == [
+        "C100001",
+        "C100002",
+    ]
+    assert state["customer_editor_generation"] == 4
     assert state["customer_page_index"] == 3
-    assert "one customer" in state["customer_error"]
+    assert state["customer_error"] is None
+    shown = locked_display_rows(state)
+    assert [row["called"] for row in shown] == [True, True]
+    marked = apply_update_status(shown, state["customer_pending"])
+    assert [row["status"] for row in marked] == [
+        UPDATE_STATUS_TEXT,
+        UPDATE_STATUS_TEXT,
+    ]
 
 
 def test_queue_then_success_and_failure():
@@ -179,9 +193,9 @@ def test_queue_then_success_and_failure():
         )
         == "queued"
     )
-    assert state["customer_pending"]["expected_called"] is None
-    assert state["customer_pending"]["called"] is True
-    assert "phone" not in state["customer_pending"]
+    assert state["customer_pending"][0]["expected_called"] is None
+    assert state["customer_pending"][0]["called"] is True
+    assert "phone" not in state["customer_pending"][0]
     shown = locked_display_rows(state)
     assert shown[0]["called"] is True
     assert state["customer_update_phase"] == "paint"
@@ -266,7 +280,7 @@ def test_completed_edit_does_not_block_the_next_customer():
         page_rows=page,
     )
     assert outcome == "queued"
-    assert state["customer_pending"]["customer_id"] == "C100002"
+    assert state["customer_pending"][0]["customer_id"] == "C100002"
     assert state["customer_editor_generation"] == 1
 
 
@@ -356,6 +370,76 @@ def test_page_change_and_refresh_clear_successful_updates():
     assert state["customer_updated_ids"] == set()
     assert state["customer_page_index"] == 2
     assert state["customer_cache_generation"] == 5
+
+
+def test_unsaved_called_edits_ignore_values_already_on_screen():
+    page = [
+        _row("C100001", True, name="Ada").model_dump(),
+        _row("C100002", False, name="Bea").model_dump(),
+    ]
+    assert has_unsaved_called_edits(
+        {0: {"called": True}, 1: {"called": True}},
+        page,
+    )
+    assert not has_unsaved_called_edits({0: {"called": True}}, page)
+
+
+def test_selection_becomes_called_edits_for_the_page():
+    page = [
+        _row("C100001", True, name="Ada").model_dump(),
+        _row("C100002", False, name="Bea").model_dump(),
+        _row("C100003", None, name="Cara").model_dump(),
+    ]
+    checked = called_edits_from_selection(page, {0, 1, 2})
+    assert 0 not in checked
+    assert checked[1]["called"] is True
+    assert checked[2]["called"] is True
+
+    cleared = called_edits_from_selection(page, set())
+    assert cleared == {0: {"called": False}}
+
+    one = called_edits_from_selection(page, {0, 1})
+    assert one == {1: {"called": True}}
+
+
+def test_bulk_check_selects_the_page_then_clears_it():
+    page = [
+        _row("C100001", True, name="Ada").model_dump(),
+        _row("C100002", False, name="Bea").model_dump(),
+        _row("C100003", None, name="Cara").model_dump(),
+    ]
+    assert page_all_called(page) is False
+    checked = bulk_toggle_called_edits(page)
+    assert "called" not in checked.get(0, {})
+    assert checked[1]["called"] is True
+    assert checked[2]["called"] is True
+    assert page_all_called(page, checked) is True
+    assert has_unsaved_called_edits(checked, page) is True
+
+    cleared = bulk_toggle_called_edits(page, checked)
+    assert cleared == {0: {"called": False}}
+    assert page_all_called(page, cleared) is False
+    assert has_unsaved_called_edits(cleared, page) is True
+
+
+def test_batch_keeps_rows_saved_before_a_failure():
+    state = _session()
+    page = [
+        _row("C100001", False, name="Ada").model_dump(),
+        _row("C100002", False, name="Bea").model_dump(),
+    ]
+    begin_called_update(
+        state,
+        edited_rows={0: {"called": True}, 1: {"called": True}},
+        page_rows=page,
+    )
+    note_update_success(state, _row("C100001", True, name="Ada").model_dump())
+    finish_update_failure(state, "conflict")
+    assert state["customer_updated_ids"] == {"C100001"}
+    assert state["customer_confirmed"]["C100001"]["called"] is True
+    assert state["customer_update_phase"] is None
+    assert state["customer_pending"] is None
+    assert state["customer_editor_generation"] == 1
 
 
 def test_failed_update_does_not_join_successful_ids():

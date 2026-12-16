@@ -7,7 +7,7 @@ are not part of this model and must not be added here.
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -52,6 +52,33 @@ def normalize_called(value: Any) -> Optional[bool]:
 
 def called_equal(left: Optional[bool], right: Optional[bool]) -> bool:
     return normalize_called(left) is normalize_called(right)
+
+
+def prepared_called_writes(
+    updates: list[Mapping[str, Any]],
+) -> list[tuple[str, Optional[bool], bool]]:
+    """Called changes for one write. Unchanged rows are omitted.
+
+    ``expected_called`` is the value the row must still have. A repeated
+    ``customer_id`` is rejected before any write.
+    """
+    prepared: list[tuple[str, Optional[bool], bool]] = []
+    seen: set[str] = set()
+    for item in updates:
+        customer_id = str(item.get("customer_id") or "").strip()
+        if not customer_id:
+            raise ValueError("customer_id is required")
+        if customer_id in seen:
+            raise ValueError("customer_id is duplicated in the called update")
+        seen.add(customer_id)
+        called = item.get("called")
+        if not isinstance(called, bool):
+            raise ValueError("called must be a boolean")
+        expected = normalize_called(item.get("expected_called"))
+        if called_equal(expected, called):
+            continue
+        prepared.append((customer_id, expected, called))
+    return prepared
 
 
 class CustomerRecord(BaseModel):

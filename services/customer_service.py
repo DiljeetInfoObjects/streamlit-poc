@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Optional
 
+from services.customer_errors import CalledBatchResult
 from services.customer_models import (
     DEFAULT_CUSTOMER_PAGE_SIZE,
     CustomerPage,
@@ -76,6 +77,19 @@ class CustomerService:
         )
         return TimedResult(
             value=record,
+            duration_seconds=time.perf_counter() - started,
+            job_id=getattr(self._repo, "last_job_id", None),
+        )
+
+    def update_called_many(
+        self,
+        updates: list[dict[str, Any]],
+    ) -> TimedResult:
+        """Write every changed Called value in one repository call."""
+        started = time.perf_counter()
+        result: CalledBatchResult = self._repo.update_called_many(updates)
+        return TimedResult(
+            value=result,
             duration_seconds=time.perf_counter() - started,
             job_id=getattr(self._repo, "last_job_id", None),
         )

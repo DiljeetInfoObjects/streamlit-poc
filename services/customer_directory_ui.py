@@ -204,13 +204,23 @@ def reset_page_for_query_change(state: MutableMapping[str, Any]) -> None:
     clear_successful_updates(state)
 
 
+def has_unsaved_called_edits(
+    edited_rows: Mapping[Any, Mapping[str, Any]],
+    page_rows: list[Mapping[str, Any]],
+) -> bool:
+    """True when the grid has Called changes that have not been written."""
+    return bool(
+        _edits_that_change_called(_normalize_edited_rows(edited_rows), page_rows)
+    )
+
+
 def begin_called_update(
     state: MutableMapping[str, Any],
     *,
     edited_rows: Mapping[Any, Mapping[str, Any]],
     page_rows: list[Mapping[str, Any]],
 ) -> str:
-    """Queue one Called edit, or reject a multi-row edit batch.
+    """Queue every Called change on the page.
 
     Returns ``queued``, ``rejected``, ``busy``, or ``ignored``.
     """
@@ -222,28 +232,32 @@ def begin_called_update(
     )
     if not normalized:
         return "ignored"
-    if len(normalized) != 1:
-        _reject_batch(state)
-        return "rejected"
-    position, changes = next(iter(normalized.items()))
-    if set(changes) != {"called"}:
-        _reject_batch(state)
-        return "rejected"
-    if position < 0 or position >= len(page_rows):
-        _reject_batch(state)
-        return "rejected"
-    original = record_from_mapping(page_rows[position])
-    requested = normalize_called(changes["called"])
-    if requested is None or not isinstance(requested, bool):
-        _reject_batch(state)
-        return "rejected"
-    if called_equal(original.called, requested):
+    pending: list[dict[str, Any]] = []
+    for position in sorted(normalized):
+        changes = normalized[position]
+        if set(changes) != {"called"}:
+            _reject_batch(state)
+            return "rejected"
+        if position < 0 or position >= len(page_rows):
+            _reject_batch(state)
+            return "rejected"
+        original = record_from_mapping(page_rows[position])
+        requested = normalize_called(changes["called"])
+        if requested is None or not isinstance(requested, bool):
+            _reject_batch(state)
+            return "rejected"
+        if called_equal(original.called, requested):
+            continue
+        pending.append(
+            {
+                **visible_payload(original),
+                "expected_called": original.called,
+                "called": requested,
+            }
+        )
+    if not pending:
         return "ignored"
-    state["customer_pending"] = {
-        **visible_payload(original),
-        "expected_called": original.called,
-        "called": requested,
-    }
+    state["customer_pending"] = pending
     state["customer_locked_rows"] = [
         visible_payload(record_from_mapping(row)) for row in page_rows
     ]
@@ -285,20 +299,32 @@ def refresh_directory(state: MutableMapping[str, Any]) -> None:
     clear_successful_updates(state)
 
 
+def _pending_items(pending: Mapping[str, Any] | list[Mapping[str, Any]] | None) -> list[Mapping[str, Any]]:
+    if not pending:
+        return []
+    if isinstance(pending, Mapping):
+        return [pending]
+    return [item for item in pending if isinstance(item, Mapping)]
+
+
 def apply_update_status(
     rows: list[Mapping[str, Any]],
-    pending: Mapping[str, Any] | None,
+    pending: Mapping[str, Any] | list[Mapping[str, Any]] | None,
     updated_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Mark the in-flight customer and every successful update still in session."""
-    pending_id = (pending or {}).get("customer_id")
+    """Mark in-flight customers and every successful update still in session."""
+    pending_ids = {
+        item.get("customer_id")
+        for item in _pending_items(pending)
+        if item.get("customer_id")
+    }
     succeeded = set(updated_ids or ())
     marked: list[dict[str, Any]] = []
     for raw in rows:
         row = dict(raw)
         customer_id = row.get("customer_id")
         row.pop("status", None)
-        if pending_id and customer_id == pending_id:
+        if customer_id in pending_ids:
             row["status"] = UPDATE_STATUS_TEXT
         elif customer_id in succeeded:
             row["status"] = UPDATED_STATUS_TEXT
@@ -309,13 +335,17 @@ def apply_update_status(
 
 
 def locked_display_rows(state: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Page snapshot with the pending Called value shown on the edited row."""
-    pending = state.get("customer_pending") or {}
+    """Page snapshot with each queued Called value shown on its row."""
+    pending_called = {
+        item.get("customer_id"): item.get("called")
+        for item in _pending_items(state.get("customer_pending"))
+    }
     rows: list[dict[str, Any]] = []
     for raw in state.get("customer_locked_rows") or []:
         row = dict(raw)
-        if row.get("customer_id") == pending.get("customer_id"):
-            row["called"] = pending.get("called")
+        customer_id = row.get("customer_id")
+        if customer_id in pending_called:
+            row["called"] = pending_called[customer_id]
         rows.append(row)
     return rows
 
@@ -325,10 +355,11 @@ def mark_update_painted(state: MutableMapping[str, Any]) -> None:
         state["customer_update_phase"] = "execute"
 
 
-def finish_update_success(
+def note_update_success(
     state: MutableMapping[str, Any],
     confirmed_row: Mapping[str, Any],
 ) -> None:
+    """Remember one saved row without ending the rest of the batch."""
     record = record_from_mapping(confirmed_row)
     confirmed = dict(state.get("customer_confirmed") or {})
     confirmed[record.customer_id] = visible_payload(record)
@@ -336,7 +367,19 @@ def finish_update_success(
     updated = set(state.get("customer_updated_ids") or ())
     updated.add(record.customer_id)
     state["customer_updated_ids"] = updated
+
+
+def finish_update_success(
+    state: MutableMapping[str, Any],
+    confirmed_row: Mapping[str, Any],
+) -> None:
+    note_update_success(state, confirmed_row)
     # Keep the editor key stable so the grid scroll position survives the write.
+    complete_called_batch(state)
+
+
+def complete_called_batch(state: MutableMapping[str, Any]) -> None:
+    """Close a finished batch and reload the page once."""
     _clear_update(state, reset_editor=False)
     state["customer_cache_generation"] = int(
         state.get("customer_cache_generation") or 0
@@ -475,7 +518,7 @@ def _called_edit_matches_display(
 
 def _reject_batch(state: MutableMapping[str, Any]) -> None:
     state["customer_error"] = (
-        "Change one customer at a time. The page was restored."
+        "Only the Called column can be updated. The page was restored."
     )
     state["customer_editor_generation"] = int(
         state.get("customer_editor_generation") or 0
@@ -489,3 +532,66 @@ def _normalize_edited_rows(
     for key, changes in edited_rows.items():
         normalized[int(key)] = dict(changes)
     return normalized
+
+
+def called_edits_from_selection(
+    page_rows: list[Mapping[str, Any]],
+    selected_positions: set[int],
+) -> dict[int, dict[str, Any]]:
+    """Called edits for the rows whose selection differs from the saved value.
+
+    A selected row means Called. This matches the grid's header checkbox:
+    select all, or clear all.
+    """
+    edits: dict[int, dict[str, Any]] = {}
+    for index, row in enumerate(page_rows):
+        desired = index in selected_positions
+        base = normalize_called(row.get("called"))
+        base_shown = False if base is None else bool(base)
+        if desired is not base_shown:
+            edits[index] = {"called": desired}
+    return edits
+
+
+def _shown_called(row: Mapping[str, Any], changes: Mapping[str, Any] | None) -> bool:
+    """Called value on screen. An unsaved edit wins; a blank value is unchecked."""
+    if changes is not None and "called" in changes:
+        return bool(changes.get("called"))
+    value = normalize_called(row.get("called"))
+    return False if value is None else bool(value)
+
+
+def page_all_called(
+    page_rows: list[Mapping[str, Any]],
+    edited_rows: Mapping[Any, Mapping[str, Any]] | None = None,
+) -> bool:
+    """True when every row on the page is checked, including unsaved edits."""
+    if not page_rows:
+        return False
+    edits = _normalize_edited_rows(edited_rows or {})
+    return all(_shown_called(row, edits.get(index)) for index, row in enumerate(page_rows))
+
+
+def bulk_toggle_called_edits(
+    page_rows: list[Mapping[str, Any]],
+    edited_rows: Mapping[Any, Mapping[str, Any]] | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Check every row on the page, or uncheck them when they are already all checked.
+
+    The result is the data editor's edited rows. Rows that already show the
+    target value do not keep a Called edit. Nothing is written.
+    """
+    edits = _normalize_edited_rows(edited_rows or {})
+    target = not page_all_called(page_rows, edits)
+    updated: dict[int, dict[str, Any]] = {}
+    for index, row in enumerate(page_rows):
+        changes = dict(edits.get(index) or {})
+        base = normalize_called(row.get("called"))
+        base_shown = False if base is None else bool(base)
+        if target is base_shown:
+            changes.pop("called", None)
+        else:
+            changes["called"] = target
+        if changes:
+            updated[index] = changes
+    return updated

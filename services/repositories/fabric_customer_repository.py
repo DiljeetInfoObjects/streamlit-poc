@@ -14,10 +14,17 @@ import pandas as pd
 
 from config.settings import Settings
 from services.customer_errors import (
+    CalledBatchResult,
     CustomerConcurrencyConflictError,
     CustomerNotFoundError,
 )
-from services.customer_models import CustomerPage, CustomerRecord, normalize_called
+from services.customer_models import (
+    CustomerPage,
+    CustomerRecord,
+    called_equal,
+    normalize_called,
+    prepared_called_writes,
+)
 from services.fabric_delta_write import (
     CustomerDeltaIntegrityError,
     DeltaCommitConflictError,
@@ -165,6 +172,65 @@ class FabricCustomerRepository:
             confirmed.called,
         )
         return confirmed
+
+    def update_called_many(
+        self,
+        updates: list[dict[str, Any]],
+    ) -> CalledBatchResult:
+        """One compare-and-swap MERGE for every changed row.
+
+        A lost commit is re-read once and is not merged again. An uncertain
+        commit is not retried.
+        """
+        corr = "delta_rs:customer_called_batch"
+        try:
+            return self._delta.update_customers_called(updates)
+        except (
+            CustomerNotFoundError,
+            CustomerConcurrencyConflictError,
+            CustomerDeltaIntegrityError,
+            DeltaIntegrityError,
+        ):
+            raise
+        except DeltaCommitUncertainError as exc:
+            self.last_job_id = corr
+            raise WriteStateUnknownError(
+                "Delta-rs called batch update outcome uncertain: "
+                f"{exc}. correlation_id={corr}. Do not retry automatically.",
+                job_id=corr,
+            ) from exc
+        except DeltaCommitConflictError:
+            self.last_job_id = corr
+            return self._result_after_lost_batch(updates)
+        except FabricDeltaWriteError as exc:
+            raise RepositoryError(str(exc)) from exc
+
+    def _result_after_lost_batch(
+        self,
+        updates: list[dict[str, Any]],
+    ) -> CalledBatchResult:
+        prepared = prepared_called_writes(updates)
+        found = self._delta.get_customers(
+            [customer_id for customer_id, _, _ in prepared]
+        )
+        saved: list[CustomerRecord] = []
+        errors: list[CustomerNotFoundError | CustomerConcurrencyConflictError] = []
+        for customer_id, expected, called in prepared:
+            current = found.get(customer_id)
+            if current is None:
+                errors.append(CustomerNotFoundError(customer_id))
+                continue
+            if called_equal(current.called, called):
+                saved.append(current)
+                continue
+            errors.append(
+                CustomerConcurrencyConflictError(
+                    customer_id,
+                    expected_called=expected,
+                    actual_called=current.called,
+                )
+            )
+        return CalledBatchResult(saved=saved, errors=errors)
 
     def _actual_called_after_conflict(self, customer_id: str) -> Optional[bool]:
         try:
