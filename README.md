@@ -28,6 +28,8 @@ With `DATA_BACKEND=local` (the default), the app uses `data/customers.db` and do
 
 ## Azure App Service
 
+The step-by-step deployment is in [Customer Calling – Production Deployment Guide](docs/PRODUCTION_DEPLOYMENT.md).
+
 The container already sets `DATA_BACKEND=fabric` and `AUTH_MODE=default`. Set these application settings. Do not set a client secret for managed identity.
 
 | Name | Example |
