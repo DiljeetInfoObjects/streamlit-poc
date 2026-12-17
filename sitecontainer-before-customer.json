@@ -1,0 +1,23 @@
+[
+  {
+    "authType": "UserCredentials",
+    "createdTime": "2026-12-14T06:34:16.796666",
+    "environmentVariables": [],
+    "id": "/subscriptions/482f6b84-071f-423c-a241-9608f547746b/resourceGroups/WK-POC-RG/providers/Microsoft.Web/sites/fabric-employee-poc-web/sitecontainers/main",
+    "image": "acrfabricemployeepoc.azurecr.io/fabric-employee-poc:employee-hub-delta-reuse-v2",
+    "inheritAppSettingsAndConnectionStrings": true,
+    "isMain": true,
+    "kind": null,
+    "lastModifiedTime": "2026-12-15T10:41:49.276666",
+    "name": "main",
+    "passwordSecret": null,
+    "resourceGroup": "WK-POC-RG",
+    "startUpCommand": "",
+    "systemData": null,
+    "targetPort": "8501",
+    "type": "Microsoft.Web/sites/sitecontainer",
+    "userManagedIdentityClientId": "",
+    "userName": "acrfabricemployeepoc",
+    "volumeMounts": []
+  }
+]

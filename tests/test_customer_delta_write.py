@@ -18,7 +18,7 @@ from services.fabric_delta_write import (
     DeltaCommitUncertainError,
     FabricDeltaWriteService,
 )
-from services.repositories.base import WriteStateUnknownError
+from services.repositories.errors import WriteStateUnknownError
 from services.repositories.fabric_customer_repository import FabricCustomerRepository
 
 

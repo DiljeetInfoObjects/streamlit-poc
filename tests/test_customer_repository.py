@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from config.settings import Settings
 from services.customer_errors import (
     CustomerConcurrencyConflictError,
@@ -219,3 +221,82 @@ def test_local_factory_uses_sqlite(tmp_path):
     page = service.list_customers(page_size=100).value
     assert page.total == 0
     assert page.rows == []
+
+
+def test_fabric_init_failure_does_not_return_sqlite(monkeypatch, tmp_path):
+    from services.repositories.errors import BackendConfigurationError
+
+    settings = Settings(
+        _env_file=None,
+        DATA_BACKEND="fabric",
+        AZURE_TENANT_ID="tenant",
+        FABRIC_SQL_SERVER="sql.example",
+        FABRIC_SQL_DATABASE="lakehouse",
+        FABRIC_WORKSPACE_ID="ws",
+        FABRIC_LAKEHOUSE_ID="lh",
+        SQLITE_DB_PATH=str(tmp_path / "should-not-open.db"),
+    )
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("fabric down")
+
+    monkeypatch.setattr(
+        "services.repositories.fabric_customer_repository.FabricCustomerRepository",
+        explode,
+    )
+    with pytest.raises(BackendConfigurationError, match="fabric down"):
+        create_customer_repository(settings)
+    assert not (tmp_path / "should-not-open.db").exists()
+
+
+def test_fabric_repository_starts_without_tenant_or_secret():
+    from services.repositories.fabric_customer_repository import (
+        FabricCustomerRepository,
+    )
+
+    settings = Settings(
+        _env_file=None,
+        DATA_BACKEND="fabric",
+        AUTH_MODE="default",
+        FABRIC_WORKSPACE_ID="ws",
+        FABRIC_LAKEHOUSE_ID="lh",
+        FABRIC_SQL_SERVER="sql.example",
+        FABRIC_SQL_DATABASE="lakehouse",
+    )
+    repo = FabricCustomerRepository(settings)
+    assert repo.backend_name == "FABRIC"
+    assert settings.azure_tenant_id is None
+    assert settings.azure_client_secret is None
+
+
+def test_missing_sql_config_does_not_ask_for_tenant():
+    from services.repositories.errors import BackendConfigurationError
+    from services.repositories.fabric_customer_repository import (
+        FabricCustomerRepository,
+    )
+
+    settings = Settings(_env_file=None, DATA_BACKEND="fabric", AUTH_MODE="default")
+    with pytest.raises(BackendConfigurationError, match="FABRIC_SQL_SERVER") as caught:
+        FabricCustomerRepository(settings)
+    text = str(caught.value)
+    assert "FABRIC_SQL_DATABASE" in text
+    assert "AZURE_TENANT_ID" not in text
+    assert "AZURE_CLIENT_SECRET" not in text
+
+
+def test_fabric_customer_repository_reports_missing_settings():
+    from services.repositories.errors import BackendConfigurationError
+    from services.repositories.fabric_customer_repository import (
+        FabricCustomerRepository,
+    )
+
+    settings = Settings(
+        _env_file=None,
+        DATA_BACKEND="fabric",
+        AZURE_TENANT_ID="tenant",
+        FABRIC_SQL_SERVER="sql.example",
+        FABRIC_SQL_DATABASE="lakehouse",
+        FABRIC_WORKSPACE_ID="ws",
+    )
+    with pytest.raises(BackendConfigurationError, match="FABRIC_LAKEHOUSE_ID"):
+        FabricCustomerRepository(settings)

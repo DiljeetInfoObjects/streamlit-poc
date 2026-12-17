@@ -26,7 +26,6 @@ tmp
 .streamlit/secrets.toml
 notebooks
 scripts
-!scripts/spike_onelake_delta_read.py
-!scripts/startup_onelake_spike.sh
 Dockerfile
 .dockerignore
+sitecontainer-before-customer.json

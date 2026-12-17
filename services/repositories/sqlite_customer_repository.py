@@ -1,4 +1,4 @@
-"""Local SQLite customer directory. A separate table from employees.
+"""Local SQLite customer directory.
 
 Page reads select five columns. Updates assign ``called`` only, with a
 null-safe compare-and-swap on the previous value.
@@ -27,7 +27,7 @@ from services.customer_models import (
 from services.customer_query import customer_page_sql
 from services.fabric_read import ConnectionStatus
 from services.logging_config import get_logger
-from services.repositories.base import RepositoryError
+from services.repositories.errors import RepositoryError
 
 logger = get_logger(__name__)
 

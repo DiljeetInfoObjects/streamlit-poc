@@ -1,7 +1,6 @@
 """Streamlit UI — Customer Calling directory.
 
-Run with ``streamlit run customer_app.py``. The Employee Hub in ``app.py``
-is a separate entry point and is not modified by this screen.
+Run with ``streamlit run customer_app.py``.
 
 Called edits stay in the grid until Update. Update writes every changed
 row in one call. Only ``called`` is sent to the repository.
@@ -19,9 +18,13 @@ from pydantic import ValidationError
 from config.settings import (
     AuthMode,
     DataBackend,
-    FabricWriteMode,
     clear_settings_cache,
     get_settings,
+)
+from services.app_session import (
+    fabric_backend_requires_app_auth,
+    should_auto_warm_app_credentials,
+    sql_warmup_process_gate,
 )
 from services.auth import AuthError, TokenAudience, get_authenticator
 from services.customer_directory_ui import (
@@ -52,23 +55,14 @@ from services.customer_models import (
     normalize_called,
 )
 from services.customer_service import CustomerService
-from services.employee_hub_ui import (
-    fabric_api_token_warmup_required,
-    fabric_backend_requires_app_auth,
-    should_auto_warm_app_credentials,
-    sql_warmup_process_gate,
-)
-from services.fabric_delta_write import (
-    CustomerDeltaIntegrityError,
-    DeltaIntegrityError,
-)
+from services.fabric_delta_write import CustomerDeltaIntegrityError
 from services.logging_config import configure_logging
-from services.repositories import create_customer_repository
-from services.repositories.base import (
+from services.repositories.errors import (
     BackendConfigurationError,
     RepositoryError,
     WriteStateUnknownError,
 )
+from services.repositories.factory import create_customer_repository
 
 clear_settings_cache()
 try:
@@ -266,7 +260,7 @@ def _get_service() -> CustomerService | None:
         return None
 
 
-@st.cache_data(ttl=settings.directory_cache_ttl_seconds, show_spinner=False)
+@st.cache_data(ttl=settings.customer_page_cache_ttl_seconds, show_spinner=False)
 def _cached_customer_page(
     data_backend: str,
     sql_server: Optional[str],
@@ -289,7 +283,7 @@ def _cached_customer_page(
     return [row.model_dump() for row in page.rows], int(page.total)
 
 
-@st.cache_data(ttl=settings.directory_cache_ttl_seconds, show_spinner=False)
+@st.cache_data(ttl=settings.customer_page_cache_ttl_seconds, show_spinner=False)
 def _cached_called_lookup(
     data_backend: str,
     sql_server: Optional[str],
@@ -602,7 +596,7 @@ def _failure_message(exc: BaseException) -> str:
             f"Customer {exc.customer_id} was not found. "
             "The previous contact status was restored."
         )
-    if isinstance(exc, (CustomerDeltaIntegrityError, DeltaIntegrityError)):
+    if isinstance(exc, CustomerDeltaIntegrityError):
         return str(exc)
     if isinstance(exc, WriteStateUnknownError):
         return (
@@ -778,13 +772,6 @@ def _ensure_app_auth() -> bool:
         with st.spinner(label):
             auth = get_authenticator(settings)
             auth.get_token_info(TokenAudience.FABRIC_SQL)
-            if fabric_api_token_warmup_required(settings.fabric_write_mode):
-                auth.get_token_info(TokenAudience.FABRIC_API)
-            elif settings.fabric_write_mode == FabricWriteMode.DELTA_RS:
-                logger.info(
-                    "Skipping Fabric REST API token warm-up "
-                    "(FABRIC_WRITE_MODE=delta_rs)"
-                )
         st.session_state.auth_ready = True
         st.session_state.auth_error = None
         st.session_state.auth_retry_required = False
@@ -830,12 +817,16 @@ def main() -> None:
 
     service = _get_service()
     if service is None:
-        st.error(
-            "The customer directory is temporarily unavailable. "
-            "Please try again shortly."
-        )
-        if st.session_state.service_error:
-            logger.error("Service init failed: %s", st.session_state.service_error)
+        detail = st.session_state.service_error or ""
+        if detail.startswith("Missing required"):
+            st.error(detail)
+        else:
+            st.error(
+                "The customer directory is temporarily unavailable. "
+                "Please try again shortly."
+            )
+        if detail:
+            logger.error("Service init failed: %s", detail)
         return
 
     if st.session_state.auth_retry_required or not _ensure_app_auth():

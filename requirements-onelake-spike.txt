@@ -1,9 +1,0 @@
-# Isolated OneLake / delta-rs connectivity spike (Phase 1).
-# Does not replace the main application requirements.txt.
-#
-#   pip install -r requirements-onelake-spike.txt
-#
-deltalake==1.7.0
-azure-identity>=1.15.0,<2.0.0
-pydantic-settings>=2.1.0,<3.0.0
-python-dotenv>=1.0.0,<2.0.0

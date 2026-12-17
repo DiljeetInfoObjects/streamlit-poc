@@ -48,26 +48,19 @@ def test_client_secret_requires_all_fields():
         auth.get_credential()
 
 
-def test_separate_scopes_for_sql_and_api():
-    s = _settings(
-        FABRIC_API_SCOPE="https://api.fabric.microsoft.com/.default",
-        FABRIC_SQL_SCOPE="https://database.windows.net/.default",
-    )
+def test_sql_scope_is_database_audience():
+    s = _settings(FABRIC_SQL_SCOPE="https://database.windows.net/.default")
     auth = FabricAuthenticator(settings=s)
     mock_cred = MagicMock()
-    mock_cred.get_token.side_effect = [
-        AccessToken("sql-token-value", 1_700_000_000),
-        AccessToken("api-token-value", 1_700_000_100),
-    ]
+    mock_cred.get_token.return_value = AccessToken("sql-token-value", 1_700_000_000)
     with patch.object(auth, "get_credential", return_value=mock_cred):
         sql = auth.get_fabric_sql_token()
-        api = auth.get_fabric_api_token()
 
     assert sql.token == "sql-token-value"
-    assert api.token == "api-token-value"
-    scopes = [c.args[0] for c in mock_cred.get_token.call_args_list]
-    assert scopes[0] == "https://database.windows.net/.default"
-    assert scopes[1] == "https://api.fabric.microsoft.com/.default"
+    mock_cred.get_token.assert_called_once_with(
+        "https://database.windows.net/.default"
+    )
+    assert not hasattr(auth, "get_fabric_api_token")
 
 
 def test_token_info_does_not_expose_secret_in_repr_fields():
@@ -76,9 +69,9 @@ def test_token_info_does_not_expose_secret_in_repr_fields():
     mock_cred = MagicMock()
     mock_cred.get_token.return_value = AccessToken("super-secret", 99)
     with patch.object(auth, "get_credential", return_value=mock_cred):
-        info = auth.get_token_info(TokenAudience.FABRIC_API)
+        info = auth.get_token_info(TokenAudience.FABRIC_SQL)
     assert info.expires_on == 99
-    assert info.audience == TokenAudience.FABRIC_API
+    assert info.audience == TokenAudience.FABRIC_SQL
     assert not hasattr(info, "token")
 
 
@@ -105,8 +98,42 @@ def test_build_interactive_credential():
         assert cred is mock_cls.return_value
 
 
+def test_storage_credential_uses_client_secret_only_when_selected():
+    from services.auth import build_storage_credential
+
+    explicit = _settings(
+        AUTH_MODE="client_secret",
+        AZURE_CLIENT_ID="cid",
+        AZURE_CLIENT_SECRET="sec",
+    )
+    with patch("services.auth.ClientSecretCredential") as secret_cls:
+        secret_cls.return_value = MagicMock()
+        build_storage_credential(explicit)
+        secret_cls.assert_called_once()
+
+    hosted = _settings(
+        AUTH_MODE="default",
+        AZURE_CLIENT_ID="cid",
+        AZURE_CLIENT_SECRET="sec",
+    )
+    with patch("services.auth.DefaultAzureCredential") as default_cls:
+        default_cls.return_value = MagicMock()
+        build_storage_credential(hosted)
+        kwargs = default_cls.call_args.kwargs
+        assert kwargs["exclude_environment_credential"] is True
+        assert kwargs["exclude_interactive_browser_credential"] is True
+        assert kwargs["managed_identity_client_id"] == "cid"
+        default_cls.reset_mock()
+
+    system = _settings(AUTH_MODE="default", AZURE_CLIENT_SECRET="sec")
+    with patch("services.auth.DefaultAzureCredential") as system_cls:
+        system_cls.return_value = MagicMock()
+        build_storage_credential(system)
+        assert system_cls.call_args.kwargs["managed_identity_client_id"] is None
+
+
 def test_default_credential_excludes_interactive_browser():
-    """ACA / headless: AUTH_MODE=default must not enable browser credential."""
+    """Hosted AUTH_MODE=default must not enable browser or environment secrets."""
     s = _settings(AUTH_MODE="default")
     auth = FabricAuthenticator(settings=s)
     with patch("services.auth.DefaultAzureCredential") as mock_cls:
@@ -114,4 +141,30 @@ def test_default_credential_excludes_interactive_browser():
         cred = auth.get_credential()
         mock_cls.assert_called_once()
         assert mock_cls.call_args.kwargs["exclude_interactive_browser_credential"] is True
+        assert mock_cls.call_args.kwargs["exclude_environment_credential"] is True
+        assert mock_cls.call_args.kwargs["managed_identity_client_id"] is None
         assert cred is mock_cls.return_value
+
+
+def test_real_default_credential_accepts_identity_arguments():
+    """The installed azure-identity build must accept this managed-identity shape."""
+    from azure.identity import DefaultAzureCredential
+
+    kwargs = {
+        "exclude_interactive_browser_credential": True,
+        "exclude_environment_credential": True,
+        "managed_identity_client_id": None,
+    }
+    assert DefaultAzureCredential(**kwargs)
+    kwargs["managed_identity_client_id"] = "00000000-0000-0000-0000-000000000000"
+    assert DefaultAzureCredential(**kwargs)
+
+
+def test_user_assigned_identity_uses_client_id_without_a_secret():
+    s = _settings(AUTH_MODE="default", AZURE_CLIENT_ID="mi-client", AZURE_CLIENT_SECRET="sec")
+    auth = FabricAuthenticator(settings=s)
+    with patch("services.auth.DefaultAzureCredential") as mock_cls:
+        mock_cls.return_value = MagicMock()
+        auth.get_credential()
+        assert mock_cls.call_args.kwargs["managed_identity_client_id"] == "mi-client"
+        assert mock_cls.call_args.kwargs["exclude_environment_credential"] is True

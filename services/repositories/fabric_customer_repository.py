@@ -1,7 +1,7 @@
 """Fabric customer repository.
 
 SQL Analytics reads pages. delta-rs updates ``called`` only.
-There is no notebook writer and no SQLite fallback.
+There is no SQLite fallback.
 An uncertain Delta commit is returned as ``WriteStateUnknownError`` and is
 not submitted again.
 """
@@ -29,13 +29,12 @@ from services.fabric_delta_write import (
     CustomerDeltaIntegrityError,
     DeltaCommitConflictError,
     DeltaCommitUncertainError,
-    DeltaIntegrityError,
     FabricDeltaWriteError,
     FabricDeltaWriteService,
 )
 from services.fabric_read import FabricReadError, FabricReadService
 from services.logging_config import get_logger
-from services.repositories.base import (
+from services.repositories.errors import (
     BackendConfigurationError,
     RepositoryError,
     WriteStateUnknownError,
@@ -140,7 +139,6 @@ class FabricCustomerRepository:
             CustomerNotFoundError,
             CustomerConcurrencyConflictError,
             CustomerDeltaIntegrityError,
-            DeltaIntegrityError,
         ):
             raise
         except DeltaCommitUncertainError as exc:
@@ -189,7 +187,6 @@ class FabricCustomerRepository:
             CustomerNotFoundError,
             CustomerConcurrencyConflictError,
             CustomerDeltaIntegrityError,
-            DeltaIntegrityError,
         ):
             raise
         except DeltaCommitUncertainError as exc:

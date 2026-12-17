@@ -1,4 +1,4 @@
-"""Customer write errors. Separate from the employee OCC exceptions."""
+"""Customer write errors."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Union
 
 from services.customer_models import CustomerRecord
-from services.repositories.base import RepositoryError
+from services.repositories.errors import RepositoryError
 
 
 class CustomerNotFoundError(RepositoryError):

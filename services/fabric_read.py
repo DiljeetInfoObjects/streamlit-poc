@@ -1,8 +1,8 @@
-"""Read employees from the Fabric Lakehouse SQL analytics endpoint.
+"""Read customers from the Fabric Lakehouse SQL analytics endpoint.
 
 The SQL analytics endpoint is read-only. All queries use parameterized SQL
 via pyodbc. Authentication uses a Microsoft Entra access token acquired for
-the SQL audience (separate from Fabric REST).
+the SQL audience (separate from the OneLake storage token).
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ def _odbc_connection_string(
 
 
 class FabricReadService:
-    """Query the employees table via the Lakehouse SQL analytics endpoint."""
+    """Query the customer table via the Lakehouse SQL analytics endpoint."""
 
     def __init__(
         self,
@@ -218,8 +218,7 @@ class FabricReadService:
         """Scoped ODBC connection. Not process- or session-global.
 
         Closes with ``close_odbc_connection`` when the block ends. pyodbc's own
-        connection context manager does not close. Visibility polls must not
-        hold this connection across retry sleeps — open a new one per attempt.
+        connection context manager does not close.
         """
         conn = self._connect()
         try:
@@ -272,109 +271,6 @@ class FabricReadService:
         df_ms = (time.perf_counter() - df_started) * 1000.0
         logger.info("fabric_read.dataframe_duration_ms=%.1f", df_ms)
         return df
-
-    def list_employees(
-        self,
-        *,
-        search: Optional[str] = None,
-        department: Optional[str] = None,
-    ) -> pd.DataFrame:
-        """Return employees as a DataFrame, optionally filtered.
-
-        Filters are applied with bound parameters — never string interpolation
-        into SQL text.
-        """
-        total_started = time.perf_counter()
-        table = self._settings.employees_qualified_name
-        sql = (
-            f"SELECT employee_id, name, department, salary, status, version, "
-            f"created_at, updated_at FROM {table} WHERE 1=1"
-        )
-        params: list[Any] = []
-
-        if search:
-            sql += " AND (name LIKE ? OR CAST(employee_id AS VARCHAR(32)) LIKE ?)"
-            pattern = f"%{search.strip()}%"
-            params.extend([pattern, pattern])
-
-        if department and department.strip() and department != "All":
-            sql += " AND department = ?"
-            params.append(department.strip())
-
-        sql += " ORDER BY employee_id"
-
-        logger.info(
-            "Querying employees (search=%s department=%s)",
-            bool(search),
-            department or "All",
-        )
-
-        try:
-            with self.open_connection() as conn:
-                df = self._execute_query_to_dataframe(
-                    conn, sql, params if params else None
-                )
-        except (FabricReadError, AuthError):
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Employee query failed: %s", type(exc).__name__)
-            raise FabricReadError(f"Failed to read employees: {exc}") from exc
-
-        total_ms = (time.perf_counter() - total_started) * 1000.0
-        logger.info(
-            "fabric_read.total_duration_ms=%.1f row_count=%s",
-            total_ms,
-            len(df),
-        )
-        logger.info("Fetched %s employee row(s)", len(df))
-        return df
-
-    def get_employee(
-        self,
-        employee_id: int,
-        *,
-        connection: Any = None,
-    ) -> Optional[pd.Series]:
-        """Return a single employee by id, or None if not found.
-
-        When ``connection`` is provided, reuse it (visibility polling). The
-        caller owns that connection's lifecycle.
-        """
-        if employee_id <= 0:
-            raise ValueError("employee_id must be a positive integer")
-
-        total_started = time.perf_counter()
-        table = self._settings.employees_qualified_name
-        sql = (
-            f"SELECT employee_id, name, department, salary, status, version, "
-            f"created_at, updated_at FROM {table} WHERE employee_id = ?"
-        )
-
-        def _run(conn: Any) -> pd.DataFrame:
-            return self._execute_query_to_dataframe(conn, sql, [employee_id])
-
-        try:
-            if connection is not None:
-                df = _run(connection)
-            else:
-                with self.open_connection() as conn:
-                    df = _run(conn)
-        except (FabricReadError, AuthError):
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise FabricReadError(
-                f"Failed to read employee {employee_id}: {exc}"
-            ) from exc
-
-        total_ms = (time.perf_counter() - total_started) * 1000.0
-        logger.info(
-            "fabric_read.total_duration_ms=%.1f operation=get_employee row_count=%s",
-            total_ms,
-            len(df),
-        )
-        if df.empty:
-            return None
-        return df.iloc[0]
 
     def list_customers_page(
         self,

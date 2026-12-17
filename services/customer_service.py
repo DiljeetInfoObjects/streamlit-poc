@@ -12,7 +12,7 @@ from services.customer_models import (
     CustomerRecord,
     normalize_called,
 )
-from services.employee_service import TimedResult
+from services.timed_result import TimedResult
 
 
 class CustomerService:
